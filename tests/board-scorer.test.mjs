@@ -394,6 +394,123 @@ test('signature is stable and changes with the board', () => {
   assert.notEqual(sig(other), sig(quiet));
 });
 
+console.log('move plan');
+
+// A board with one ready move: swap (0,2) with (1,2) makes red red red.
+const planBoard = g([
+  'red red orange green blue',
+  'orange green red blue yellow',
+  'green blue yellow orange purple',
+  'blue yellow orange purple green',
+  'yellow orange purple green red'
+]);
+
+// The same board with jelly under the match and icing next to it.
+const planBoardBlocked = g([
+  'J:red J:red orange green blue',
+  'I green red blue yellow',
+  'green blue yellow orange purple',
+  'blue yellow orange purple green',
+  'yellow orange purple green red'
+]);
+
+test('counts blocked cells', () => {
+  assert.equal(CORE.countBlockers(quiet), 0);
+  assert.equal(CORE.countBlockers(planBoardBlocked), 3);
+});
+
+test('simulateMove clears jelly and damages icing next to a clear', () => {
+  const before = CORE.countBlockers(planBoardBlocked);
+  const after = CORE.simulateMove(planBoardBlocked, { a: { r: 0, c: 2 }, b: { r: 1, c: 2 } }, CORE.makeRng(1));
+  assert.equal(after.length, 5);
+  assert.equal(after[0].length, 5);
+  assert.ok(CORE.countBlockers(after) < before, 'the move should clear blocked cells');
+  assert.equal(CORE.countBlockers(after), 0);
+});
+
+test('simulateMove refills every empty cell', () => {
+  const after = CORE.simulateMove(planBoard, { a: { r: 0, c: 2 }, b: { r: 1, c: 2 } }, CORE.makeRng(3));
+  after.forEach((row) => row.forEach((c) => {
+    assert.ok(c.color || c.special === 'bomb', 'every cell needs a candy after the refill');
+  }));
+});
+
+test('simulateMove without a match keeps the same candies', () => {
+  const after = CORE.simulateMove(planBoard, { a: { r: 4, c: 0 }, b: { r: 4, c: 1 } }, CORE.makeRng(1));
+  // Only the two swapped candies move; no clear and no refill happens.
+  assert.equal(after[4][0].color, 'orange');
+  assert.equal(after[4][1].color, 'yellow');
+  assert.equal(after[0][0].color, 'red');
+});
+
+test('planMoves lists the next moves and a rough move count', () => {
+  const plan = CORE.planMoves(planBoardBlocked, { plies: 4 });
+  assert.ok(plan.moves.length >= 1);
+  assert.equal(plan.moves.length, plan.plies);
+  assert.equal(plan.moves[0].a.r, 0);
+  assert.equal(plan.moves[0].a.c, 2);
+  assert.equal(plan.blockersLeft, 3);
+  assert.ok(plan.blockersClearedPerMove > 0);
+  assert.ok(plan.estimate >= 1 && plan.estimate <= 10, 'estimate should be a small number, got ' + plan.estimate);
+  assert.equal(plan.rough, true);
+});
+
+test('planMoves gives no goal count when no blockers are left', () => {
+  const plan = CORE.planMoves(planBoard, { plies: 2 });
+  assert.equal(plan.blockersLeft, 0);
+  assert.equal(plan.estimate, null);
+});
+
+test('a colour bomb move is used up in the plan', () => {
+  const grid = g([
+    'B red orange green blue',
+    'orange green red blue yellow',
+    'green blue yellow orange purple',
+    'blue yellow orange purple green',
+    'yellow orange purple green red'
+  ]);
+  // The first move is the colour bomb, and it is used up by the swap.
+  const after = CORE.simulateMove(grid, { a: { r: 0, c: 0 }, b: { r: 0, c: 1 } }, CORE.makeRng(2));
+  let bombs = 0;
+  after.forEach((row) => row.forEach((c) => { if (c.special === 'bomb') bombs++; }));
+  assert.equal(bombs, 0, 'the colour bomb is still on the board after its move');
+
+  // No bomb is left, so a colour bomb move cannot appear twice.
+  const plan = CORE.planMoves(grid, { plies: 5 });
+  const bombMoves = plan.moves.filter((m) => /bomb/i.test(m.kind));
+  assert.equal(bombMoves.length, 1, 'the plan played the colour bomb ' + bombMoves.length + ' times');
+});
+
+test('hueStep handles the wrap at 0 and 360', () => {
+  assert.equal(CORE.hueStep(350, 10), 20);
+  assert.equal(CORE.hueStep(10, 350), -20);
+  assert.equal(CORE.hueStep(0, 180), 180);
+});
+
+test('a level tint keeps the colour names apart', () => {
+  // Every candy shifted 18 degrees to the cold side, as a night level does.
+  const tinted = CORE.COLORS.map((name) => CORE.normHue(CORE.HUE_REF[name] + 18));
+  const palette = CORE.buildPalette(tinted);
+  assert.equal(palette.length, 6);
+  CORE.COLORS.forEach((name) => {
+    const hue = CORE.normHue(CORE.HUE_REF[name] + 18);
+    assert.equal(CORE.pickColor(hue, palette), name, 'a tinted ' + name + ' was named wrong');
+  });
+});
+
+test('an untilted board names every colour right', () => {
+  const palette = CORE.buildPalette(CORE.COLORS.map((n) => CORE.HUE_REF[n]));
+  CORE.COLORS.forEach((name) => {
+    assert.equal(CORE.pickColor(CORE.HUE_REF[name] + 3, palette), name);
+  });
+});
+
+test('planMoves is the same on every run for one seed', () => {
+  const a = CORE.planMoves(planBoard, { plies: 3, seed: 99 });
+  const b = CORE.planMoves(planBoard, { plies: 3, seed: 99 });
+  assert.deepEqual(a, b);
+});
+
 console.log('');
 if (failures.length) {
   console.log(pass + ' passed, ' + failures.length + ' failed');

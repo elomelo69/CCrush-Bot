@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ccrush bot
 // @namespace    https://github.com/elomelo69/CCrush-Bot
-// @version      1.2.0
+// @version      1.3.0
 // @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
 // @author       elomelo69
 // @homepageURL  https://github.com/elomelo69/CCrush-Bot
@@ -424,43 +424,216 @@
     };
   }
 
-  // Cluster hues so a level tint does not break colour names.
-  function buildPalette(hues) {
-    var seeds = [355, 25, 52, 110, 215, 285];
-    if (!hues || !hues.length) {
-      return seeds.map(function (h) { return { hue: h, color: nearestColor(h), count: 0 }; });
-    }
-    var cents = seeds.slice();
-    for (var iter = 0; iter < 8; iter++) {
-      var acc = cents.map(function () { return { x: 0, y: 0, n: 0 }; });
-      hues.forEach(function (h) {
-        var bi = 0, bd = 999;
-        cents.forEach(function (c, i) {
-          var d = hueDist(h, c);
-          if (d < bd) { bd = d; bi = i; }
-        });
-        var rad = (h * Math.PI) / 180;
-        acc[bi].x += Math.cos(rad);
-        acc[bi].y += Math.sin(rad);
-        acc[bi].n++;
-      });
-      cents = cents.map(function (c, i) {
-        if (!acc[i].n) return c;
-        return normHue((Math.atan2(acc[i].y, acc[i].x) * 180) / Math.PI);
-      });
-    }
-    var counts = cents.map(function () { return 0; });
-    hues.forEach(function (h) {
-      var bi = 0, bd = 999;
-      cents.forEach(function (c, i) {
-        var d = hueDist(h, c);
-        if (d < bd) { bd = d; bi = i; }
-      });
-      counts[bi]++;
+  // ---- move plan -------------------------------------------------------
+
+  // Small seeded random source, so a plan is the same on every reload.
+  function makeRng(seed) {
+    var s = (seed == null ? 12345 : seed) >>> 0;
+    return function () {
+      s = (s * 1664525 + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+  }
+
+  function countBlockers(grid) {
+    var n = 0;
+    grid.forEach(function (row) {
+      row.forEach(function (c) { if (c && c.blocker && c.blocker !== 'none') n++; });
     });
-    return cents
-      .map(function (c, i) { return { hue: c, color: nearestColor(c), count: counts[i] }; })
-      .filter(function (p) { return p.count > 0; });
+    return n;
+  }
+
+  function refillColor(rng) {
+    var i = Math.floor(rng() * COLORS.length);
+    return COLORS[i >= COLORS.length ? COLORS.length - 1 : i];
+  }
+
+  // Drop the candies down, then fill the top of each column with new candies.
+  function gravity(grid) {
+    var rows = grid.length, cols = grid[0].length;
+    for (var c = 0; c < cols; c++) {
+      var write = rows - 1;
+      for (var r = rows - 1; r >= 0; r--) {
+        var c0 = grid[r][c];
+        if (c0 && (c0.color || c0.special === 'bomb')) {
+          if (write !== r) { grid[write][c] = c0; grid[r][c] = cell(null); }
+          write--;
+        }
+      }
+    }
+    return grid;
+  }
+
+  // One swap, then the clear, the blocker damage, the drop and a new fill.
+  // New candies are a guess, so the result is only a rough preview.
+  function simulateMove(grid, move, rng) {
+    var rand = rng || makeRng(1);
+    var work = cloneGrid(grid);
+    var a = move.a, b = move.b;
+    if (!inBounds(work, a) || !inBounds(work, b)) return work;
+    var A = work[a.r][a.c], B = work[b.r][b.c];
+    work[a.r][a.c] = B;
+    work[b.r][b.c] = A;
+
+    var rows = work.length, cols = work[0].length;
+    var cleared = new Set();
+    function clearAt(r, c) {
+      if (r >= 0 && c >= 0 && r < rows && c < cols) cleared.add(r + ',' + c);
+    }
+    function clearNear(p, radius) {
+      for (var dr = -radius; dr <= radius; dr++) {
+        for (var dc = -radius; dc <= radius; dc++) {
+          if (Math.abs(dr) + Math.abs(dc) <= radius) clearAt(p.r + dr, p.c + dc);
+        }
+      }
+    }
+    function clearColor(color) {
+      work.forEach(function (row, r) {
+        row.forEach(function (c0, c) { if (c0 && c0.color === color) clearAt(r, c); });
+      });
+    }
+
+    var groups = [];
+    var aBomb = A.special === 'bomb', bBomb = B.special === 'bomb';
+    if (aBomb || bBomb) {
+      // A colour bomb is used up on the swap, so the plan does not repeat it.
+      if (aBomb && bBomb) {
+        work.forEach(function (row, r) { row.forEach(function (c0, c) { if (c0 && c0.color) clearAt(r, c); }); });
+      } else {
+        var other = aBomb ? B : A;
+        if (other.color) clearColor(other.color);
+        clearNear({ r: aBomb ? a.r : b.r, c: aBomb ? a.c : b.c }, 1);
+      }
+      clearAt(a.r, a.c);
+      clearAt(b.r, b.c);
+    } else if (A.special !== 'none' && B.special !== 'none') {
+      // Two specials clear a wide area and both are used up.
+      clearNear(a, 2);
+      clearNear(b, 2);
+    } else {
+      groups = findMatches(work).filter(function (g) {
+        return g.cells.some(function (rc) {
+          return (rc[0] === a.r && rc[1] === a.c) || (rc[0] === b.r && rc[1] === b.c);
+        });
+      });
+      if (!groups.length) return work;
+      groups.forEach(function (g) {
+        g.cells.forEach(function (rc) { clearAt(rc[0], rc[1]); });
+      });
+    }
+    // Jelly sits under a candy and goes with the clear. Icing, chocolate and
+    // licorice take damage when a cleared candy touches them.
+    cleared.forEach(function (k) {
+      var p = k.split(',').map(Number);
+      var c = work[p[0]][p[1]];
+      if (c && c.blocker && c.blocker !== 'none') c.blocker = 'none';
+      [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) {
+        var nr = p[0] + d[0], nc = p[1] + d[1];
+        if (nr < 0 || nc < 0 || nr >= rows || nc >= cols) return;
+        var n = work[nr][nc];
+        if (n && n.blocker && n.blocker !== 'none' && !n.color) n.blocker = 'none';
+      });
+    });
+
+    cleared.forEach(function (k) {
+      var p = k.split(',').map(Number);
+      var c = work[p[0]][p[1]];
+      if (c && c.blocker && c.blocker !== 'none' && c.color) { c.color = null; c.special = 'none'; return; }
+      work[p[0]][p[1]] = cell(null);
+    });
+
+    gravity(work);
+
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        if (!work[r][c].color && work[r][c].special !== 'bomb' && work[r][c].blocker === 'none') {
+          work[r][c] = cell(refillColor(rand));
+        }
+      }
+    }
+
+    groups.forEach(function (g) {
+      if (g.creates === 'match') return;
+      var at = work[g.at.r] && work[g.at.r][g.at.c];
+      if (at && at.color) {
+        at.color = g.color || at.color;
+        at.special = g.creates === 'striped' ? (g.striped || 'hstripe') : g.creates;
+      }
+    });
+
+    return work;
+  }
+
+  // Play the best move forward a few steps. `estimate` is the rough number of
+  // moves that clear the blockers on the board now.
+  function planMoves(grid, opts) {
+    var o = opts || {};
+    var plies = o.plies == null ? 5 : o.plies;
+    var rand = makeRng(o.seed == null ? 20261212 : o.seed);
+    var work = cloneGrid(grid);
+    var startBlockers = countBlockers(work);
+    var left = startBlockers, applied = 0, clearedBlockers = 0;
+    var out = [];
+
+    for (var i = 0; i < plies; i++) {
+      var moves = enumerateMoves(work);
+      if (!moves.length) break;
+      var m = moves[0];
+      out.push({ a: { r: m.a.r, c: m.a.c }, b: { r: m.b.r, c: m.b.c }, kind: m.kind, score: m.score, clears: m.clears });
+      work = simulateMove(work, m, rand);
+      applied++;
+      var now = countBlockers(work);
+      clearedBlockers += Math.max(0, left - now);
+      left = now;
+    }
+
+    var perMove = applied ? clearedBlockers / applied : 0;
+    var estimate = startBlockers > 0
+      ? Math.max(1, Math.ceil(startBlockers / Math.max(0.75, perMove)))
+      : null;
+
+    return {
+      moves: out,
+      blockersLeft: startBlockers,
+      blockersClearedPerMove: Math.round(perMove * 100) / 100,
+      estimate: estimate,
+      plies: applied,
+      rough: true
+    };
+  }
+
+  // A signed hue step, -180..180, so 355 and 5 are 10 apart, not 350.
+  function hueStep(from, to) {
+    var d = normHue(to) - normHue(from);
+    if (d > 180) d -= 360;
+    if (d < -180) d += 360;
+    return d;
+  }
+
+  // A level can tint the whole board (a blue night level, a yellow level).
+  // Measure one hue shift for every candy, so the six colour names stay
+  // apart. Clustering the hues can merge orange into yellow, which names a
+  // candy with the wrong colour.
+  function buildPalette(hues) {
+    var steps = [];
+    (hues || []).forEach(function (h) {
+      var best = null;
+      COLORS.forEach(function (name) {
+        var d = hueStep(HUE_REF[name], h);
+        if (best == null || Math.abs(d) < Math.abs(best)) best = d;
+      });
+      if (best != null && Math.abs(best) <= 70) steps.push(best);
+    });
+
+    var shift = 0;
+    if (steps.length) {
+      steps.sort(function (a, b) { return a - b; });
+      shift = steps[Math.floor(steps.length / 2)];
+    }
+
+    return COLORS.map(function (name) {
+      return { hue: normHue(HUE_REF[name] + shift), color: name, count: 0, shift: Math.round(shift * 10) / 10 };
+    });
   }
 
   function pickColor(hue, palette) {
@@ -481,6 +654,7 @@
     SCORE: SCORE,
     normHue: normHue,
     hueDist: hueDist,
+    hueStep: hueStep,
     nearestColor: nearestColor,
     cell: cell,
     mkGrid: mkGrid,
@@ -493,6 +667,10 @@
     hasAnyMove: hasAnyMove,
     boardSignature: boardSignature,
     validateBoard: validateBoard,
+    makeRng: makeRng,
+    countBlockers: countBlockers,
+    simulateMove: simulateMove,
+    planMoves: planMoves,
     buildPalette: buildPalette,
     pickColor: pickColor
   };
@@ -530,6 +708,7 @@
     moves: 0,
     lastStop: '',
     lastError: '',
+    plan: null,
     status: 'ready',
     keysBound: false,
     calibration: false,
@@ -718,7 +897,7 @@
     var cw = box.width / cols, ch = box.height / rows;
     var x0 = box.left + c * cw, y0 = box.top + r * ch;
     var n = 0, colorful = 0, white = 0, rowWhite = 0, colWhite = 0, borderWhite = 0, centerWhite = 0;
-    var sx = 0, sy = 0, hues = [];
+    var sx = 0, sy = 0, chromaSum = 0, hues = [];
 
     for (var i = 0; i < 5; i++) {
       for (var j = 0; j < 5; j++) {
@@ -726,16 +905,27 @@
         var py = Math.round(y0 + OFFS[i] * ch);
         if (px < 0 || py < 0 || px >= W || py >= H) continue;
         var k = (py * W + px) * 4;
-        var hsl = rgbToHsl(data[k], data[k + 1], data[k + 2]);
+        var r0 = data[k], g0 = data[k + 1], b0 = data[k + 2];
+        var hsl = rgbToHsl(r0, g0, b0);
+        // Colour depth, 0..1, from brightest to darkest channel. White icing
+        // and cream blockers have a high HSL saturation, but almost no depth,
+        // so depth is the test that keeps them apart from candy.
+        var chroma = (Math.max(r0, g0, b0) - Math.min(r0, g0, b0)) / 255;
+        var light = (Math.max(r0, g0, b0) + Math.min(r0, g0, b0)) / 510;
         n++;
-        if (hsl.s > 0.32 && hsl.l > 0.18) {
+        chromaSum += chroma;
+        if (chroma > 0.22 && light > 0.12 && light < 0.96) {
           colorful++;
-          var rad = (hsl.h * Math.PI) / 180;
-          sx += Math.cos(rad) * hsl.s;
-          sy += Math.sin(rad) * hsl.s;
-          hues.push(hsl.h);
+          // Only a strong colour sets the hue. A soft edge pixel is a blend
+          // of the candy and the board, and drags the hue to the wrong side.
+          if (chroma > 0.32) {
+            var rad = (hsl.h * Math.PI) / 180;
+            sx += Math.cos(rad) * chroma;
+            sy += Math.sin(rad) * chroma;
+            hues.push(hsl.h);
+          }
         }
-        var isWhite = hsl.s < 0.22 && hsl.l > 0.7;
+        var isWhite = chroma <= 0.13 && light > 0.68;
         if (isWhite) white++;
         if (isWhite && i === 2) rowWhite++;
         if (isWhite && j === 2) colWhite++;
@@ -759,6 +949,7 @@
       borderWhite: borderWhite / 16,
       centerWhite: centerWhite ? 1 : 0,
       hue: hue,
+      chroma: chromaSum / Math.max(n, 1),
       spread: hues.length ? far / hues.length : 0
     };
   }
@@ -842,11 +1033,13 @@
   }
 
   function classifyStats(st, palette) {
+    // A pale cell with almost no colour depth is a blocker, not a light candy.
+    if (st.whiteRatio > 0.6 && st.colorful < 0.14) return cell(null, { blocker: 'icing' });
     if (st.colorful < 0.3) {
       if (st.whiteRatio > 0.45) return cell(null, { blocker: 'icing' });
       return cell(null);
     }
-    if (st.spread > 0.55 && st.colorful > 0.6 && st.centerWhite < 0.6) {
+    if (st.spread > 0.6 && st.colorful > 0.5 && st.centerWhite < 0.6) {
       return cell(null, { special: 'bomb' });
     }
     var color = pickColor(st.hue, palette);
@@ -1027,9 +1220,11 @@
         grid: read.grid,
         board: read.board,
         moves: moves,
+        plan: planMoves(read.grid, { plies: 5 }),
         signature: read.board.signature,
         at: Date.now()
       };
+      STATE.plan = STATE.learned.plan;
       STATE.canvasEl = read.board.primary.el;
       STATE.lastError = '';
       STATE.lastStop = moves.length ? '' : 'no valid move on this board';
@@ -1042,6 +1237,7 @@
     } catch (e) {
       STATE.lastError = String((e && e.message) || e);
       STATE.learned = null;
+      STATE.plan = null;
       STATE.status = 'learn failed: ' + STATE.lastError;
       note(STATE.status);
       render();
@@ -1208,10 +1404,26 @@
     'border:1px solid #4a5568;border-radius:6px;padding:4px}',
     '#ccrush-panel .ccr-mini{display:block;margin:4px auto 4px;border:1px solid #35405252;border-radius:6px;background:#0b0e13}',
     '#ccrush-panel .ccr-move{font-size:10px;opacity:.85;word-break:break-word}',
+    '#ccrush-panel .ccr-plan{font-size:10px;line-height:1.5;white-space:pre-line;word-break:break-word;',
+    'border-top:1px solid #2a3547;margin-top:5px;padding-top:5px;opacity:.95}',
+    '#ccrush-panel .ccr-plan b{color:#28d7ff}',
     '#ccrush-badge{position:fixed;right:12px;bottom:12px;z-index:2147483647;display:none;',
     'font:700 11px/1 system-ui,sans-serif;padding:7px 9px;border:1px solid #28d7ff;border-radius:8px;',
     'background:rgba(14,17,24,.96);color:#28d7ff;cursor:pointer}'
   ].join('');
+
+  function planText() {
+    var plan = STATE.plan;
+    if (!plan) return 'plan: learn first';
+    var lines = [];
+    plan.moves.slice(0, 3).forEach(function (m, i) {
+      lines.push((i + 1) + '. (' + m.a.r + ',' + m.a.c + ') -> (' + m.b.r + ',' + m.b.c + ') ' + m.kind);
+    });
+    if (!lines.length) lines.push('no move to plan');
+    if (plan.estimate) lines.push('about ' + plan.estimate + ' moves to clear ' + plan.blockersLeft + ' blocked cells');
+    else lines.push('no blocked cells seen - the goal count is not readable');
+    return 'plan (rough)\n' + lines.join('\n');
+  }
 
   function panelDoc() { return STATE.hostDoc || document; }
 
@@ -1243,7 +1455,8 @@
       '<option value="safe">Safe</option></select>',
       '<button class="ccr-min" data-act="cal" title="Show the read on the game canvas">🎯</button></div>',
       '<canvas class="ccr-mini" id="ccrush-mini" width="150" height="150" style="width:150px;height:150px"></canvas>',
-      '<div class="ccr-move" data-role="move">no board learned</div>'
+      '<div class="ccr-move" data-role="move">no board learned</div>',
+      '<div class="ccr-plan" data-role="plan">no plan yet</div>'
     ].join('');
     doc.body.appendChild(wrap);
 
@@ -1584,6 +1797,9 @@
         + 'score ' + move.score + ' - ' + move.kind;
     }
 
+    var planEl = panel.querySelector('[data-role=plan]');
+    if (planEl) planEl.textContent = planText();
+
     drawMini();
     drawCalibration();
   }
@@ -1709,6 +1925,11 @@
     getMoves: function () { return (STATE.learned && STATE.learned.moves) || []; },
     setSpeed: function (name) { if (CONFIG.speeds[name]) CONFIG.speed = name; return CONFIG.speed; },
     calibrate: function (on) { setCalibration(on == null ? !STATE.calibration : on); return STATE.calibration; },
+    plan: function (plies) {
+      if (STATE.plan && plies == null) return STATE.plan;
+      if (!STATE.learned) return null;
+      return planMoves(STATE.learned.grid, { plies: plies == null ? 5 : plies });
+    },
     setGrid: function (rows, cols) {
       CONFIG.manual = CONFIG.manual || {};
       CONFIG.manual.rows = rows;

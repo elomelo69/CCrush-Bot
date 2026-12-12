@@ -19,6 +19,10 @@ stops when the board is not clear or not safe.
   level tints do not break the colour names.
 - Names standard candies, striped candies, wrapped candies, colour bombs and
   the common blockers (jelly, icing, chocolate, licorice).
+- Measures the colour depth of each cell, so a pale white icing or cream
+  blocker is a blocker, not a light candy.
+- Measures one hue shift for the whole level, so a tinted level keeps all six
+  colour names apart (orange does not become yellow).
 - Builds the 2D grid, finds every legal swap, simulates the result, and ranks
   the moves:
   1. special combos (bomb + bomb, bomb + special, wrapped + wrapped,
@@ -27,6 +31,32 @@ stops when the board is not clear or not safe.
   3. clearing blockers, and bigger clears
 - Draws a small board preview in the panel and highlights the top swap with
   its score and match type. Nothing is clicked yet.
+- Plays the best move forward a few steps and shows the next 3 moves plus a
+  rough count of the moves that clear the blocked cells (see Plan).
+
+### Plan
+
+The plan block in the panel answers "how many moves does this level need?"
+as a rough count:
+
+```
+plan (rough)
+1. (1,1) -> (1,2) match 4
+2. (4,3) -> (4,4) striped
+3. (0,0) -> (1,0) match 3
+about 12 moves to clear 9 blocked cells
+```
+
+![Panel with the plan block](docs/panel-plan.png)
+
+The bot simulates the best move, drops the candies, and refills the top with
+guessed colours. The new candies are a guess, so line 2 and 3 are a plan, not
+a promise. Line 1 is the real best move on the board you learned.
+
+The move count comes from the blocked cells on the board (jelly, icing,
+chocolate, licorice). The bot cannot read a goal like "collect 128 blue" from
+the canvas, so for a collect goal it says `no blocked cells seen - the goal
+count is not readable` and you count that goal yourself.
 
 **Phase 2 - Execute** (`▶️ 2. Execute` / `💡 1 Move`)
 
@@ -87,7 +117,9 @@ when that frame is on one of these hosts.
    to check the read. Click `🎯` again to hide it.
 4. Click `💡 1 Move` to play only that move, or `▶️ 2. Execute` to keep playing.
 5. Click `⏹ Stop` or press `Escape` to abort at any time.
-6. If the preview looks wrong, press `1. Learn` again on a still board.
+6. Read the plan block under the preview for the next moves and a rough move
+   count. Learn again after each move to refresh it.
+7. If the preview looks wrong, press `1. Learn` again on a still board.
    If it is still wrong, see Troubleshooting.
 
 ![Calibration overlay on a test board](docs/calibration-overlay.png)
@@ -119,6 +151,7 @@ CCRush.oneMove();        // play the top move once
 CCRush.execute();        // play until Stop, Escape or a guard trips
 CCRush.stop();
 CCRush.getMoves();       // ranked moves for the learned board
+CCRush.plan();           // next moves + rough move count for the learned board
 CCRush.setSpeed('safe');
 CCRush.calibrate(true);  // draw the read on the game canvas
 CCRush.calibrate(false);
