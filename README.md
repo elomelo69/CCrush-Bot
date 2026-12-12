@@ -10,6 +10,10 @@ stops when the board is not clear or not safe.
 
 ## 1. What it does
 
+The bot has no level table. It learns the number of rows and columns, the
+holes, the blockers and the goals from the pixels on every scan, so the same
+code runs on a plain board, a cut-out board or a jelly level.
+
 **Phase 1 - Learn** (`🔍 1. Learn`)
 
 - Finds the game `<canvas>` on the page, also inside same-origin iframes.
@@ -18,7 +22,15 @@ stops when the board is not clear or not safe.
 - Reads each cell with cell-relative sampling, so shadows, highlights and
   level tints do not break the colour names.
 - Names standard candies, striped candies, wrapped candies, colour bombs and
-  the common blockers (jelly, icing, chocolate, licorice).
+  the blockers on the board, grouped by job:
+  - `underlay` - jelly under a candy
+  - `immobile` - frosting, meringue, waffle (holds its cell)
+  - `mobile` - licorice swirl (drops with gravity)
+  - `hazard` - chocolate (spreads if it is not hit)
+- Marks a hole in the board as `VOID`, and drops nothing through it. A swap
+  into or out of a void cell is never scored or attempted.
+- Reads a lock as a candy with a dark X, and an ingredient as a collectible
+  that must reach the bottom row.
 - Measures the colour depth of each cell, so a pale white icing or cream
   blocker is a blocker, not a light candy.
 - Measures one hue shift for the whole level, so a tinted level keeps all six
@@ -33,6 +45,19 @@ stops when the board is not clear or not safe.
   its score and match type. Nothing is clicked yet.
 - Plays the best move forward a few steps and shows the next 3 moves plus a
   rough count of the moves that clear the blocked cells (see Plan).
+
+### Goals and pace
+
+The HUD line in the panel shows `Moves`, `Goals` and `Pace`.
+
+- `Goals` is the count of jelly, blockers, chocolate, locks and ingredients on
+  the board right now. The bot reads them from the pixels, so it needs no
+  level table.
+- `Pace` compares the rough move count with the moves left: `safe`, `tight` or
+  `short`.
+- The moves counter is drawn on the game canvas, so the bot cannot read it
+  without OCR. Type it once with `CCRush.setMoves(21)`; the bot lowers it by
+  one after each move. Until then the line shows `Moves: ?`.
 
 ### Plan
 
@@ -158,6 +183,10 @@ CCRush.calibrate(false);
 CCRush.setGrid(9, 9);    // manual grid size if detection is wrong
 CCRush.setBox(0, 0, 600, 600); // manual playfield box in canvas pixels
 CCRush.readBoard();      // raw read: grid + board meta
+CCRush.goals();          // goal counts of the last read
+CCRush.setMoves(21);     // moves left, by hand (the counter is in the canvas)
+CCRush.plan();           // next moves + rough move count
+CCRush.stats();          // raw per-cell features, for tuning the classifier
 ```
 
 ---
@@ -259,7 +288,24 @@ file, so you can see which build is installed.
 
 ---
 
-## 7. Limits
+## 7. What is not automatic yet
+
+- **Moves counter.** It is text on the game canvas. Without OCR the bot cannot
+  read it, so use `CCRush.setMoves(n)`.
+- **Goal cards.** "Collect 40 blue" or "clear 3 cakes" sit on the HUD as
+  sprites. The bot counts the entities on the board instead.
+- **Ingredient, fish and lucky candy sprites.** The core models them
+  (`ingredient`, drop scoring, gravity), but the sprite test is not tuned on a
+  real board yet, so a cherry can read as an empty cell.
+- **Fences and barriers.** The core stops a swap across a stored bar, but the
+  visual fence test is not tuned on a real board yet.
+- **Colour bomb + fish, colour bomb + wrapped.** The colour bomb is scored and
+  simulated; the fish and wrapped parts are counted as a plain special hit.
+
+All of these need one screenshot of the real game with the calibration overlay
+on. Send that, and the tests get tuned to it.
+
+## 8. Limits
 
 - The classifier is a set of measured heuristics, not a trained model. It can
   misread a cell on an unusual level or a heavy animation. The Learn preview

@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ccrush bot
 // @namespace    https://github.com/elomelo69/CCrush-Bot
-// @version      1.3.0
+// @version      1.4.0
 // @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
 // @author       elomelo69
 // @homepageURL  https://github.com/elomelo69/CCrush-Bot
@@ -17,7 +17,7 @@
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
-// Build: 1.3.0 on 2026-12-12 04:03:52 UTC (sha256:c4020d13e69f8bc8)
+// Build: 1.4.0 on 2026-12-12 04:49:46 UTC (sha256:872a49eecafb57d1)
 
 
 'use strict';
@@ -57,7 +57,20 @@
     bombBomb: 6000,    // colour bomb + colour bomb
     stripedStriped: 1200, // striped + striped, a cross clear
     stripedWrapped: 1900, // striped + wrapped, three rows and three columns
-    wrappedWrapped: 2300  // wrapped + wrapped, a wide double blast
+    wrappedWrapped: 2300, // wrapped + wrapped, a wide double blast
+    unlock: 200,      // a locked candy of the cleared colour
+    drop: 380,        // an ingredient that reaches the bottom row
+    lowRow: 12        // pays for a clear in the lower half of the board
+  };
+
+  // What each blocker is worth when a move clears it. A spreading hazard goes
+  // first, because it multiplies on the next turn.
+  var BLOCKER_SCORE = {
+    chocolate: 340,
+    icing: 130,
+    frosting: 130,
+    licorice: 150,
+    jelly: 90
   };
 
   // A special candy that takes part in a clear lights up and clears more.
@@ -93,17 +106,65 @@
       color: color || null,
       special: o.special || 'none',
       blocker: o.blocker || 'none',
+      void: !!o.void,
+      lock: !!o.lock,
+      ingredient: !!o.ingredient,
       unknown: !!o.unknown,
-      hue: o.hue == null ? null : o.hue
+      hue: o.hue == null ? null : o.hue,
+      bars: o.bars || null
     };
   }
 
+  // Every blocker in the game fits one of these four jobs.
+  var BLOCKER_KIND = {
+    jelly: 'underlay',     // playable cell with jelly underneath
+    icing: 'immobile',     // frosting, meringue, waffle, toffee, honey
+    frosting: 'immobile',
+    licorice: 'mobile',    // licorice swirl, drops with gravity
+    chocolate: 'hazard'    // spreads every turn if it is not hit
+  };
+
+  function blockerKind(c) { return (c && c.blocker && BLOCKER_KIND[c.blocker]) || null; }
+  function isUnderlay(c) { return blockerKind(c) === 'underlay'; }
+  function isImmobile(c) { return blockerKind(c) === 'immobile'; }
+  function isMobile(c) { return blockerKind(c) === 'mobile'; }
+  function isHazard(c) { return blockerKind(c) === 'hazard'; }
+  function isLocked(c) { return !!(c && c.lock); }
+  function isIngredient(c) { return !!(c && c.ingredient); }
+  function isVoid(c) { return !!(c && c.void); }
+
+  // A candy can be dragged only when it sits on a real cell, is not held by a
+  // lock, and has a colour or is a colour bomb.
+  function isSwappable(c) {
+    return !!c && !c.void && !c.lock && !c.ingredient && !isImmobile(c) && !isHazard(c)
+      && (!!c.color || c.special === 'bomb');
+  }
+
+  // A candy takes part in a match only when it is free on a real cell.
+  function matchable(c) { return !!c && !!c.color && !c.void && !c.lock && !c.ingredient; }
+
   function isCandy(c) { return !!(c && c.color); }
+
+  // A fence between two cells stops the swap: the bar is stored on the upper
+  // or the left cell of the pair.
+  function barred(grid, a, b) {
+    if (!inBounds(grid, a) || !inBounds(grid, b)) return true;
+    var pr = Math.min(a.r, b.r), pc = Math.min(a.c, b.c);
+    var C = grid[pr] && grid[pr][pc];
+    if (!C || !C.bars) return false;
+    if (a.r === b.r) return !!C.bars.right;
+    if (a.c === b.c) return !!C.bars.down;
+    return false;
+  }
 
   function cloneGrid(grid) {
     return grid.map(function (row) {
       return row.map(function (c) {
-        return { color: c.color, special: c.special, blocker: c.blocker, unknown: c.unknown, hue: c.hue };
+        return {
+          color: c.color, special: c.special, blocker: c.blocker, void: c.void,
+          lock: c.lock, ingredient: c.ingredient, unknown: c.unknown, hue: c.hue,
+          bars: c.bars ? { right: !!c.bars.right, down: !!c.bars.down } : null
+        };
       });
     });
   }
@@ -112,14 +173,17 @@
   //   'red'  normal candy       'H:red' horizontal striped
   //   'V:red' vertical striped  'W:red' wrapped
   //   'B'    colour bomb        'J:red' jelly under a red candy
+  //   'F:red' locked red candy  'G' ingredient    'V' void cell
   //   '.'    empty              'I' icing   'C' chocolate   'L' licorice
   function mkGrid(spec) {
     return spec.map(function (line) {
       return line.trim().split(/\s+/).map(function (token) {
         if (token === '.' || token === '_') return cell(null);
+        if (token === 'V') return cell(null, { void: true });
         if (token === 'I') return cell(null, { blocker: 'icing' });
         if (token === 'C') return cell(null, { blocker: 'chocolate' });
         if (token === 'L') return cell(null, { blocker: 'licorice' });
+        if (token === 'G') return cell(null, { ingredient: true });
         if (token === 'B') return cell(null, { special: 'bomb' });
         var parts = token.split(':');
         if (parts.length === 1) return cell(parts[0]);
@@ -128,9 +192,22 @@
         if (kind === 'V') return cell(color, { special: 'vstripe' });
         if (kind === 'W') return cell(color, { special: 'wrapped' });
         if (kind === 'J') return cell(color, { blocker: 'jelly' });
+        if (kind === 'F') return cell(color, { lock: true });
         return cell(color);
       });
     });
+  }
+
+  // Fences (candy cane, icing bars) are stored on the upper or left cell.
+  function setBars(grid, list) {
+    (list || []).forEach(function (bar) {
+      var c0 = grid[bar.r] && grid[bar.r][bar.c];
+      if (!c0) return;
+      c0.bars = c0.bars || { right: false, down: false };
+      if (bar.dir === 'right' || bar.dir === 'h') c0.bars.right = true;
+      if (bar.dir === 'down' || bar.dir === 'v') c0.bars.down = true;
+    });
+    return grid;
   }
 
   function findRuns(grid) {
@@ -140,9 +217,9 @@
       c = 0;
       while (c < cols) {
         var start = grid[r][c];
-        if (!isCandy(start)) { c++; continue; }
+        if (!matchable(start)) { c++; continue; }
         var e = c;
-        while (e + 1 < cols && isCandy(grid[r][e + 1]) && grid[r][e + 1].color === start.color) e++;
+        while (e + 1 < cols && matchable(grid[r][e + 1]) && grid[r][e + 1].color === start.color) e++;
         if (e - c + 1 >= 3) {
           var hCells = [];
           for (var i = c; i <= e; i++) hCells.push([r, i]);
@@ -155,9 +232,9 @@
       r = 0;
       while (r < rows) {
         var top = grid[r][c];
-        if (!isCandy(top)) { r++; continue; }
+        if (!matchable(top)) { r++; continue; }
         var b = r;
-        while (b + 1 < rows && isCandy(grid[b + 1][c]) && grid[b + 1][c].color === top.color) b++;
+        while (b + 1 < rows && matchable(grid[b + 1][c]) && grid[b + 1][c].color === top.color) b++;
         if (b - r + 1 >= 3) {
           var vCells = [];
           for (var j = r; j <= b; j++) vCells.push([j, c]);
@@ -253,8 +330,9 @@
     if (Math.abs(a.r - b.r) + Math.abs(a.c - b.c) !== 1) return null;
     var A = grid[a.r][a.c], B = grid[b.r][b.c];
     if (!A || !B) return null;
-    if (!A.color && A.special !== 'bomb') return null;
-    if (!B.color && B.special !== 'bomb') return null;
+    // A void cell, a lock, an immobile blocker or a fence makes the swap illegal.
+    if (!isSwappable(A) || !isSwappable(B)) return null;
+    if (barred(grid, a, b)) return null;
 
     var dir = b.c - a.c === 1 ? 'right' : b.c - a.c === -1 ? 'left' : b.r - a.r === 1 ? 'down' : 'up';
     var base = { a: { r: a.r, c: a.c }, b: { r: b.r, c: b.c }, dir: dir };
@@ -313,19 +391,42 @@
       g.cells.forEach(function (rc) { cleared.add(rc[0] + ',' + rc[1]); });
     });
 
-    var blockers = 0, specials = 0, activation = 0;
+    var blockers = 0, specials = 0, activation = 0, blockerValue = 0, unlocked = 0, dropped = 0;
+    var hazardHit = false, low = 0;
     cleared.forEach(function (k) {
       var p = k.split(',').map(Number);
       var c = work[p[0]][p[1]];
-      if (c.blocker && c.blocker !== 'none') blockers++;
+      if (c.blocker && c.blocker !== 'none') {
+        blockers++;
+        blockerValue += BLOCKER_SCORE[c.blocker] || SCORE.blocker;
+        if (c.blocker === 'chocolate') hazardHit = true;
+      }
       if (c.special && c.special !== 'none') {
         specials++;
         activation += activationValue(c.special);
       }
+      if (p[0] >= work.length / 2) low++;
     });
 
-    var score = SCORE.match + SCORE.perCell * cleared.size + SCORE.blocker * blockers
-      + SCORE.specialClear * specials + activation + SCORE.groupExtra * (groups.length - 1);
+    // A clear next to a lock of the same colour opens the lock. A clear under
+    // an ingredient lets it fall closer to the exit.
+    var clearColor = groups[0] ? groups[0].color : (A.color || B.color);
+    cleared.forEach(function (k) {
+      var p = k.split(',').map(Number);
+      [[1, 0], [-1, 0], [0, 1], [0, -1]].forEach(function (d) {
+        var nr = p[0] + d[0], nc = p[1] + d[1];
+        if (!inBounds(work, { r: nr, c: nc })) return;
+        var n = work[nr][nc];
+        if (n && n.lock && n.color === clearColor) unlocked++;
+        if (n && n.ingredient && nr === work.length - 1) dropped++;
+        if (n && isHazard(n)) hazardHit = true;
+      });
+    });
+
+    var score = SCORE.match + SCORE.perCell * cleared.size + blockerValue
+      + SCORE.specialClear * specials + activation + SCORE.groupExtra * (groups.length - 1)
+      + SCORE.unlock * unlocked + SCORE.drop * dropped + SCORE.lowRow * low;
+    if (hazardHit) score += 120;
 
     var creates = groups.map(function (g) {
       if (g.creates === 'striped') score += SCORE.striped;
@@ -345,6 +446,9 @@
       blockers: blockers,
       kind: kind,
       creates: creates,
+      unlocked: unlocked,
+      dropped: dropped,
+      hazard: hazardHit,
       groups: groups.length
     });
   }
@@ -450,14 +554,16 @@
     return COLORS[i >= COLORS.length ? COLORS.length - 1 : i];
   }
 
-  // Drop the candies down, then fill the top of each column with new candies.
+  // Drop the free items down a column. A void cell is a hole and nothing falls
+  // through it. Mobile blockers and ingredients fall with the candies.
   function gravity(grid) {
     var rows = grid.length, cols = grid[0].length;
     for (var c = 0; c < cols; c++) {
       var write = rows - 1;
       for (var r = rows - 1; r >= 0; r--) {
         var c0 = grid[r][c];
-        if (c0 && (c0.color || c0.special === 'bomb')) {
+        if (c0 && c0.void) { write = Math.min(write, r - 1); continue; }
+        if (c0 && (c0.color || c0.special === 'bomb' || c0.ingredient || isMobile(c0))) {
           if (write !== r) { grid[write][c] = c0; grid[r][c] = cell(null); }
           write--;
         }
@@ -548,7 +654,9 @@
 
     for (var r = 0; r < rows; r++) {
       for (var c = 0; c < cols; c++) {
-        if (!work[r][c].color && work[r][c].special !== 'bomb' && work[r][c].blocker === 'none') {
+        var w0 = work[r][c];
+        if (!w0.void && !w0.color && w0.special !== 'bomb' && !w0.ingredient
+          && w0.blocker === 'none' && !w0.lock) {
           work[r][c] = cell(refillColor(rand));
         }
       }
@@ -566,14 +674,51 @@
     return work;
   }
 
+  // Everything on the board that a level can ask the player to clear.
+  function boardGoals(grid) {
+    var g = {
+      rows: grid.length, cols: grid[0].length, playable: 0, void: 0,
+      jelly: 0, immobile: 0, mobile: 0, hazard: 0, locked: 0, ingredient: 0,
+      colors: {}
+    };
+    COLORS.forEach(function (n) { g.colors[n] = 0; });
+    grid.forEach(function (row) {
+      row.forEach(function (c) {
+        if (!c || c.void) { g.void++; return; }
+        g.playable++;
+        if (isUnderlay(c)) g.jelly++;
+        if (isImmobile(c)) g.immobile++;
+        if (isMobile(c)) g.mobile++;
+        if (isHazard(c)) g.hazard++;
+        if (c.lock) g.locked++;
+        if (c.ingredient) g.ingredient++;
+        if (c.color) g.colors[c.color]++;
+      });
+    });
+    g.total = g.jelly + g.immobile + g.mobile + g.hazard + g.locked + g.ingredient;
+    return g;
+  }
+
+  function goalSummary(g) {
+    var parts = [];
+    if (g.jelly) parts.push(g.jelly + ' jelly');
+    if (g.immobile) parts.push(g.immobile + ' blocker');
+    if (g.mobile) parts.push(g.mobile + ' licorice');
+    if (g.hazard) parts.push(g.hazard + ' chocolate');
+    if (g.locked) parts.push(g.locked + ' locked');
+    if (g.ingredient) parts.push(g.ingredient + ' ingredient');
+    return parts.length ? parts.join(' | ') : 'no clearable goal on the board';
+  }
+
   // Play the best move forward a few steps. `estimate` is the rough number of
-  // moves that clear the blockers on the board now.
+  // moves that clear the goals on the board now.
   function planMoves(grid, opts) {
     var o = opts || {};
     var plies = o.plies == null ? 5 : o.plies;
     var rand = makeRng(o.seed == null ? 20261212 : o.seed);
     var work = cloneGrid(grid);
-    var startBlockers = countBlockers(work);
+    var goals = boardGoals(work);
+    var startBlockers = goals.total;
     var left = startBlockers, applied = 0, clearedBlockers = 0;
     var out = [];
 
@@ -584,7 +729,7 @@
       out.push({ a: { r: m.a.r, c: m.a.c }, b: { r: m.b.r, c: m.b.c }, kind: m.kind, score: m.score, clears: m.clears });
       work = simulateMove(work, m, rand);
       applied++;
-      var now = countBlockers(work);
+      var now = boardGoals(work).total;
       clearedBlockers += Math.max(0, left - now);
       left = now;
     }
@@ -597,11 +742,21 @@
     return {
       moves: out,
       blockersLeft: startBlockers,
+      goals: goals,
+      summary: goalSummary(goals),
       blockersClearedPerMove: Math.round(perMove * 100) / 100,
       estimate: estimate,
       plies: applied,
       rough: true
     };
+  }
+
+  // Compare the rough move count with the moves the level still gives.
+  function paceOf(plan, movesLeft) {
+    if (!plan || plan.estimate == null || movesLeft == null || !isFinite(movesLeft)) return 'unknown';
+    if (plan.estimate <= movesLeft * 0.7) return 'safe';
+    if (plan.estimate <= movesLeft) return 'tight';
+    return 'short';
   }
 
   // A signed hue step, -180..180, so 355 and 5 are 10 apart, not 350.
@@ -669,7 +824,25 @@
     hasAnyMove: hasAnyMove,
     boardSignature: boardSignature,
     validateBoard: validateBoard,
+    BLOCKER_KIND: BLOCKER_KIND,
+    BLOCKER_SCORE: BLOCKER_SCORE,
+    blockerKind: blockerKind,
+    isUnderlay: isUnderlay,
+    isImmobile: isImmobile,
+    isMobile: isMobile,
+    isHazard: isHazard,
+    isLocked: isLocked,
+    isIngredient: isIngredient,
+    isVoid: isVoid,
+    isSwappable: isSwappable,
+    matchable: matchable,
+    barred: barred,
+    setBars: setBars,
+    boardGoals: boardGoals,
+    goalSummary: goalSummary,
+    paceOf: paceOf,
     makeRng: makeRng,
+    gravity: gravity,
     countBlockers: countBlockers,
     simulateMove: simulateMove,
     planMoves: planMoves,
@@ -711,6 +884,8 @@
     lastStop: '',
     lastError: '',
     plan: null,
+    goals: null,
+    movesLeft: null,
     status: 'ready',
     keysBound: false,
     calibration: false,
@@ -895,11 +1070,12 @@
 
   var OFFS = [0.15, 0.325, 0.5, 0.675, 0.85];
 
-  function sampleCell(data, W, H, box, rows, cols, r, c) {
+  function sampleCell(data, W, H, box, rows, cols, r, c, bg) {
     var cw = box.width / cols, ch = box.height / rows;
     var x0 = box.left + c * cw, y0 = box.top + r * ch;
     var n = 0, colorful = 0, white = 0, rowWhite = 0, colWhite = 0, borderWhite = 0, centerWhite = 0;
-    var sx = 0, sy = 0, chromaSum = 0, hues = [];
+    var bgHits = 0, darkCross = 0, crossN = 0, lightSum = 0, ringBlue = 0;
+    var sx = 0, sy = 0, chromaSum = 0, hues = [], strong = [];
 
     for (var i = 0; i < 5; i++) {
       for (var j = 0; j < 5; j++) {
@@ -918,21 +1094,37 @@
         chromaSum += chroma;
         if (chroma > 0.22 && light > 0.12 && light < 0.96) {
           colorful++;
-          // Only a strong colour sets the hue. A soft edge pixel is a blend
-          // of the candy and the board, and drags the hue to the wrong side.
-          if (chroma > 0.32) {
-            var rad = (hsl.h * Math.PI) / 180;
-            sx += Math.cos(rad) * chroma;
-            sy += Math.sin(rad) * chroma;
-            hues.push(hsl.h);
-          }
+          var rad = (hsl.h * Math.PI) / 180;
+          sx += Math.cos(rad) * chroma;
+          sy += Math.sin(rad) * chroma;
+          hues.push(hsl.h);
+          // A soft edge pixel is a blend of the candy and the board, so only a
+          // strong colour counts when the hues are checked for a rainbow.
+          if (chroma > 0.32) strong.push(hsl.h);
         }
+        lightSum += light;
         var isWhite = chroma <= 0.13 && light > 0.68;
         if (isWhite) white++;
         if (isWhite && i === 2) rowWhite++;
         if (isWhite && j === 2) colWhite++;
-        if (isWhite && (i === 0 || i === 4 || j === 0 || j === 4)) borderWhite++;
+        if (i === 0 || i === 4 || j === 0 || j === 4) {
+          if (isWhite) borderWhite++;
+          // Jelly sits under the candy and shows as a pale blue rim. The test
+          // needs a pale rim, so a blue candy does not count as jelly.
+          if (chroma > 0.08 && light > 0.66 && light < 0.94 && hsl.h > 175 && hsl.h < 235) ringBlue++;
+        }
         if (isWhite && i === 2 && j === 2) centerWhite++;
+        // A lock draws a dark X over the candy.
+        if (i === j || i + j === 4) {
+          crossN++;
+          if (light < 0.34 && chroma < 0.3) darkCross++;
+        }
+        if (bg) {
+          // A tight match: dark chocolate is near the page colour, so a loose
+          // test would call every dark blocker a hole.
+          var d0 = Math.abs(r0 - bg[0]) + Math.abs(g0 - bg[1]) + Math.abs(b0 - bg[2]);
+          if (d0 < 45) bgHits++;
+        }
       }
     }
 
@@ -940,8 +1132,9 @@
     var hue = hues.length ? normHue((Math.atan2(sy, sx) * 180) / Math.PI) : null;
     var far = 0;
     if (hue != null) {
-      hues.forEach(function (h) { if (hueDist(h, hue) > 45) far++; });
+      strong.forEach(function (h) { if (hueDist(h, hue) > 45) far++; });
     }
+    var spread = strong.length ? far / strong.length : 0;
 
     return {
       colorful: colorful / denom,
@@ -952,7 +1145,11 @@
       centerWhite: centerWhite ? 1 : 0,
       hue: hue,
       chroma: chromaSum / Math.max(n, 1),
-      spread: hues.length ? far / hues.length : 0
+      light: lightSum / Math.max(n, 1),
+      bgRatio: bgHits / Math.max(n, 1),
+      ringBlue: ringBlue / 16,
+      crossDark: crossN ? darkCross / crossN : 0,
+      spread: spread
     };
   }
 
@@ -1009,7 +1206,26 @@
     return best;
   }
 
-  function pickGrid(data, W, H, box) {
+  // The board background, taken from the canvas corners. It is the reference
+  // for a cell with no tray.
+  // The colour that fills the most pixels: the tray on a full board, the page
+  // background on a board with cutouts. A hole matches this colour.
+  function readBackground(data, W, H) {
+    var bins = {}, best = null, bestN = 0;
+    for (var y = 0; y < H; y += 4) {
+      for (var x = 0; x < W; x += 4) {
+        var k = (y * W + x) * 4;
+        var key = (data[k] >> 5) + ',' + (data[k + 1] >> 5) + ',' + (data[k + 2] >> 5);
+        var b = bins[key] || (bins[key] = { n: 0, r: 0, g: 0, b: 0 });
+        b.n++; b.r += data[k]; b.g += data[k + 1]; b.b += data[k + 2];
+        if (b.n > bestN) { bestN = b.n; best = b; }
+      }
+    }
+    if (!best) return null;
+    return [best.r / best.n, best.g / best.n, best.b / best.n];
+  }
+
+  function pickGrid(data, W, H, box, bg) {
     var profiles = edgeProfiles(data, W, H);
     var left = Math.round(box.left), right = Math.round(box.left + box.width) - 1;
     var top = Math.round(box.top), bottom = Math.round(box.top + box.height) - 1;
@@ -1023,7 +1239,7 @@
 
     var stats = [];
     for (var r = 0; r < useRows; r++) {
-      for (var c = 0; c < useCols; c++) stats.push(sampleCell(data, W, H, box, useRows, useCols, r, c));
+      for (var c = 0; c < useCols; c++) stats.push(sampleCell(data, W, H, box, useRows, useCols, r, c, bg));
     }
 
     return {
@@ -1035,11 +1251,24 @@
   }
 
   function classifyStats(st, palette) {
+    // A hole in the board: a flat, very dark patch with no candy.
+    if (st.colorful < 0.2 && st.light < 0.2 && st.chroma < 0.12) return cell(null, { void: true });
+    // Blockers first: chocolate and licorice are flat and dark, and must not
+    // reach the candy tests.
+    if (st.light < 0.22 && st.chroma < 0.2) return cell(null, { blocker: 'licorice' });
+    if (st.light < 0.55 && st.chroma < 0.55 && st.hue != null && hueDist(st.hue, 25) < 20) {
+      return cell(null, { blocker: 'chocolate' });
+    }
     // A pale cell with almost no colour depth is a blocker, not a light candy.
     if (st.whiteRatio > 0.6 && st.colorful < 0.14) return cell(null, { blocker: 'icing' });
     if (st.colorful < 0.3) {
       if (st.whiteRatio > 0.45) return cell(null, { blocker: 'icing' });
       return cell(null);
+    }
+
+    // A dark X over a bright candy is a lock.
+    if (st.crossDark > 0.55 && st.colorful > 0.35 && st.light > 0.3 && st.hue != null) {
+      return cell(pickColor(st.hue, palette), { lock: true, hue: st.hue });
     }
     if (st.spread > 0.6 && st.colorful > 0.5 && st.centerWhite < 0.6) {
       return cell(null, { special: 'bomb' });
@@ -1055,6 +1284,8 @@
       return cell(color, { special: 'vstripe', hue: st.hue });
     }
     var unknown = st.colorful < 0.42 || !color;
+    // A pale blue rim under the candy is jelly.
+    if (st.ringBlue >= 0.2) return cell(color, { blocker: 'jelly', unknown: unknown, hue: st.hue });
     return cell(color, { unknown: unknown, hue: st.hue });
   }
 
@@ -1075,24 +1306,46 @@
       : detectBox(data, comp.width, comp.height);
     if (box.width < 60 || box.height < 60) throw new Error('playfield is too small: ' + Math.round(box.width) + 'x' + Math.round(box.height));
 
-    var pick = pickGrid(data, comp.width, comp.height, box);
-    var palette = buildPalette(
-      pick.stats.filter(function (s) { return s.hue != null && s.colorful > 0.35; }).map(function (s) { return s.hue; })
-    );
+    var bg = readBackground(data, comp.width, comp.height);
+    var pick = pickGrid(data, comp.width, comp.height, box, bg);
 
-    var grid = [];
-    for (var r = 0; r < pick.rows; r++) {
-      var row = [];
-      for (var c = 0; c < pick.cols; c++) row.push(classifyStats(pick.stats[r * pick.cols + c], palette));
-      grid.push(row);
+    function buildFrom(p) {
+      var palette = buildPalette(
+        p.stats.filter(function (s) { return s.hue != null && s.colorful > 0.35; }).map(function (s) { return s.hue; })
+      );
+      var out = [];
+      for (var r = 0; r < p.rows; r++) {
+        var row = [];
+        for (var c = 0; c < p.cols; c++) row.push(classifyStats(p.stats[r * p.cols + c], palette));
+        out.push(row);
+      }
+      return { grid: out, palette: palette };
     }
 
+    var built = buildFrom(pick);
+    // If most cells look like a hole, the tray and the page look the same.
+    // Keep the rectangular grid rather than a board with no playable cell.
+    var voidCount = 0;
+    built.grid.forEach(function (row) { row.forEach(function (c) { if (c && c.void) voidCount++; }); });
+    if (voidCount > pick.rows * pick.cols * 0.6) {
+      pick = pickGrid(data, comp.width, comp.height, box, null);
+      built = buildFrom(pick);
+      bg = null;
+    }
+    var grid = built.grid;
+    var palette = built.palette;
+    STATE.lastStats = pick.stats;
+    STATE.lastDims = { rows: pick.rows, cols: pick.cols, bg: bg };
+
+    var goals = boardGoals(grid);
     var out = {
       grid: grid,
+      goals: goals,
       board: {
         rows: pick.rows,
         cols: pick.cols,
         box: box,
+        bg: bg,
         palette: palette,
         primary: list[0],
         comp: comp,
@@ -1222,17 +1475,19 @@
         grid: read.grid,
         board: read.board,
         moves: moves,
+        goals: read.goals,
         plan: planMoves(read.grid, { plies: 5 }),
         signature: read.board.signature,
         at: Date.now()
       };
       STATE.plan = STATE.learned.plan;
+      STATE.goals = read.goals;
       STATE.canvasEl = read.board.primary.el;
       STATE.lastError = '';
       STATE.lastStop = moves.length ? '' : 'no valid move on this board';
-      STATE.status = moves.length
-        ? 'learned ' + read.board.rows + 'x' + read.board.cols + ' - ' + moves.length + ' moves'
-        : 'learned ' + read.board.rows + 'x' + read.board.cols + ' - no moves';
+      STATE.status = 'learned ' + read.board.rows + 'x' + read.board.cols
+        + ' - ' + moves.length + ' moves' + (moves.length ? '' : ' found')
+        + ' - ' + goalSummary(read.goals);
       note(STATE.status);
       render();
       return STATE.learned;
@@ -1240,6 +1495,7 @@
       STATE.lastError = String((e && e.message) || e);
       STATE.learned = null;
       STATE.plan = null;
+      STATE.goals = null;
       STATE.status = 'learn failed: ' + STATE.lastError;
       note(STATE.status);
       render();
@@ -1279,6 +1535,7 @@
     }
 
     STATE.moves++;
+    if (STATE.movesLeft != null) STATE.movesLeft = Math.max(0, STATE.movesLeft - 1);
     STATE.learned = null;
     STATE.lastRead = null;
     STATE.status = 'move ' + STATE.moves + ' done';
@@ -1388,27 +1645,34 @@
   // ---- panel -----------------------------------------------------------
 
   var CSS = [
-    '#ccrush-panel{position:fixed;right:12px;bottom:12px;z-index:2147483647;width:196px;',
+    '#ccrush-panel{position:fixed;right:12px;bottom:12px;z-index:2147483647;width:270px;',
+    'box-sizing:border-box;display:flex;flex-direction:column;gap:8px;overflow:hidden;',
     'font:11px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#eef4ff;',
     'background:rgba(14,17,24,.96);border:1px solid #28d7ff;border-radius:10px;',
-    'padding:8px 9px;box-shadow:0 8px 26px rgba(0,0,0,.55);text-align:left}',
-    '#ccrush-panel .ccr-head{display:flex;align-items:center;gap:6px;margin-bottom:5px}',
+    'padding:9px 10px;box-shadow:0 8px 26px rgba(0,0,0,.55);text-align:left}',
+    '#ccrush-panel *{box-sizing:border-box}',
+    '#ccrush-panel .ccr-head{display:flex;align-items:center;gap:6px}',
     '#ccrush-panel .ccr-title{color:#28d7ff;font-weight:700;font-size:12px;flex:1}',
-    '#ccrush-panel .ccr-status{opacity:.9;margin-bottom:6px;min-height:28px;word-break:break-word}',
-    '#ccrush-panel .ccr-row{display:flex;gap:4px;margin-bottom:4px}',
-    '#ccrush-panel button{font:11px/1 system-ui,sans-serif;padding:6px 6px;border:1px solid #4a5568;',
-    'border-radius:6px;background:#1f2733;color:#fff;cursor:pointer;flex:1;white-space:nowrap}',
+    '#ccrush-panel .ccr-hud{font-size:10px;padding:4px 6px;border-radius:6px;background:#182030;',
+    'white-space:normal;word-break:break-word}',
+    '#ccrush-panel .ccr-hud[data-pace=tight]{background:#3a2c12;color:#ffd76b}',
+    '#ccrush-panel .ccr-hud[data-pace=short]{background:#3a1717;color:#ff8f8f}',
+    '#ccrush-panel .ccr-status{opacity:.9;min-height:26px;word-break:break-word}',
+    '#ccrush-panel .ccr-row{display:flex;gap:6px;min-width:0}',
+    '#ccrush-panel button{font:11px/1 system-ui,sans-serif;padding:7px 6px;border:1px solid #4a5568;',
+    'border-radius:6px;background:#1f2733;color:#fff;cursor:pointer;flex:1 1 0;min-width:0;',
+    'white-space:nowrap;overflow:hidden;text-overflow:ellipsis}',
     '#ccrush-panel button:hover{background:#2b3646;border-color:#28d7ff}',
     '#ccrush-panel button[data-act=stop]{background:#7a1f1f;border-color:#ff6b6b}',
     '#ccrush-panel button[data-act=cal].on{background:#0d2a33;border-color:#28d7ff;color:#28d7ff}',
-    '#ccrush-panel .ccr-min{flex:0 0 auto!important;padding:4px 7px!important}',
-    '#ccrush-panel select{flex:1;font:11px/1 system-ui,sans-serif;background:#1f2733;color:#fff;',
-    'border:1px solid #4a5568;border-radius:6px;padding:4px}',
-    '#ccrush-panel .ccr-mini{display:block;margin:4px auto 4px;border:1px solid #35405252;border-radius:6px;background:#0b0e13}',
-    '#ccrush-panel .ccr-move{font-size:10px;opacity:.85;word-break:break-word}',
+    '#ccrush-panel .ccr-min{flex:0 0 auto!important;padding:6px 9px!important}',
+    '#ccrush-panel select{flex:1 1 0;min-width:0;font:11px/1 system-ui,sans-serif;background:#1f2733;color:#fff;',
+    'border:1px solid #4a5568;border-radius:6px;padding:6px}',
+    '#ccrush-panel .ccr-mini{display:block;width:100%;height:auto;border:1px solid #35405252;',
+    'border-radius:6px;background:#0b0e13}',
+    '#ccrush-panel .ccr-moves{font-size:10px;line-height:1.55;white-space:pre-line;word-break:break-word}',
     '#ccrush-panel .ccr-plan{font-size:10px;line-height:1.5;white-space:pre-line;word-break:break-word;',
-    'border-top:1px solid #2a3547;margin-top:5px;padding-top:5px;opacity:.95}',
-    '#ccrush-panel .ccr-plan b{color:#28d7ff}',
+    'border-top:1px solid #2a3547;padding-top:6px;opacity:.95}',
     '#ccrush-badge{position:fixed;right:12px;bottom:12px;z-index:2147483647;display:none;',
     'font:700 11px/1 system-ui,sans-serif;padding:7px 9px;border:1px solid #28d7ff;border-radius:8px;',
     'background:rgba(14,17,24,.96);color:#28d7ff;cursor:pointer}'
@@ -1418,13 +1682,34 @@
     var plan = STATE.plan;
     if (!plan) return 'plan: learn first';
     var lines = [];
-    plan.moves.slice(0, 3).forEach(function (m, i) {
-      lines.push((i + 1) + '. (' + m.a.r + ',' + m.a.c + ') -> (' + m.b.r + ',' + m.b.c + ') ' + m.kind);
-    });
-    if (!lines.length) lines.push('no move to plan');
-    if (plan.estimate) lines.push('about ' + plan.estimate + ' moves to clear ' + plan.blockersLeft + ' blocked cells');
-    else lines.push('no blocked cells seen - the goal count is not readable');
+    if (plan.estimate) {
+      lines.push('about ' + plan.estimate + ' moves to clear ' + plan.blockersLeft + ' goal cells');
+    } else {
+      lines.push('no clearable goal on the board - score goal only');
+    }
+    if (STATE.movesLeft != null) lines.push('moves left: ' + STATE.movesLeft + ' (set by hand)');
     return 'plan (rough)\n' + lines.join('\n');
+  }
+
+  // The three best swaps, labelled Best, Alt and Safe.
+  function movesText() {
+    var learned = STATE.learned;
+    if (!learned) return 'no board learned';
+    var moves = learned.moves || [];
+    if (!moves.length) return 'no legal move on this board';
+    var label = ['1. Best', '2. Alt ', '3. Safe'];
+    return moves.slice(0, 3).map(function (m, i) {
+      var tag = m.hazard ? ' [!chocolate]' : m.dropped ? ' [!drop]' : m.unlocked ? ' [!unlock]' : '';
+      return label[i] + ': (' + m.a.r + ',' + m.a.c + ') <-> (' + m.b.r + ',' + m.b.c + ')\n'
+        + '   ' + m.kind + ' - score ' + m.score + tag;
+    }).join('\n');
+  }
+
+  function hudText() {
+    var goals = STATE.goals ? goalSummary(STATE.goals) : '-';
+    var moves = STATE.movesLeft == null ? '?' : STATE.movesLeft;
+    var paceName = paceOf(STATE.plan, STATE.movesLeft);
+    return 'Moves: ' + moves + ' | Goals: ' + goals + ' | Pace: ' + paceName;
   }
 
   function panelDoc() { return STATE.hostDoc || document; }
@@ -1447,17 +1732,19 @@
     wrap.innerHTML = [
       '<div class="ccr-head"><span class="ccr-title">ccrush bot</span>',
       '<button class="ccr-min" data-act="min" title="Hide panel">-</button></div>',
+      '<div class="ccr-hud" data-role="hud">Moves: ? | Goals: - | Pace: ?</div>',
       '<div class="ccr-status" data-role="status">ready</div>',
       '<div class="ccr-row"><button data-act="learn">🔍 1. Learn</button></div>',
-      '<div class="ccr-row"><button data-act="exec" data-role="exec">▶️ 2. Execute</button>',
-      '<button data-act="one">💡 1 Move</button></div>',
+      '<div class="ccr-row"><button data-act="one">💡 1 Move</button>',
+      '<button data-act="exec" data-role="exec">▶️ Auto Win</button></div>',
       '<div class="ccr-row"><select data-role="speed">',
       '<option value="fast">Fast</option>',
       '<option value="normal" selected>Normal</option>',
       '<option value="safe">Safe</option></select>',
+      '<button data-act="stop">⏹ Stop</button>',
       '<button class="ccr-min" data-act="cal" title="Show the read on the game canvas">🎯</button></div>',
-      '<canvas class="ccr-mini" id="ccrush-mini" width="150" height="150" style="width:150px;height:150px"></canvas>',
-      '<div class="ccr-move" data-role="move">no board learned</div>',
+      '<canvas class="ccr-mini" id="ccrush-mini" width="260" height="260"></canvas>',
+      '<div class="ccr-moves" data-role="move">no board learned</div>',
       '<div class="ccr-plan" data-role="plan">no plan yet</div>'
     ].join('');
     doc.body.appendChild(wrap);
@@ -1487,7 +1774,8 @@
         return;
       }
       if (act === 'learn') { if (STATE.running) return; learn(); }
-      if (act === 'exec' || act === 'stop') { if (STATE.running) stop('stop button'); else run(); }
+      if (act === 'exec') { if (STATE.running) stop('stop button'); else run(); }
+      if (act === 'stop') { if (STATE.running || STATE.busy) stop('stop button'); }
       if (act === 'one') { oneMove(); }
       if (act === 'cal') { setCalibration(!STATE.calibration); }
     }, true);
@@ -1559,7 +1847,22 @@
         var x = ox + c * size, y = oy + r * size;
         ctx.fillStyle = '#1a2130';
         ctx.fillRect(x, y, size - 1, size - 1);
-        if (cellv && cellv.color) {
+        if (cellv && cellv.void) {
+          ctx.strokeStyle = 'rgba(120,140,170,.35)';
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(x + 2, y + 2);
+          ctx.lineTo(x + size - 3, y + size - 3);
+          ctx.stroke();
+        } else if (cellv && cellv.ingredient) {
+          ctx.beginPath();
+          ctx.arc(x + size / 2, y + size / 2, size / 2 - 3, 0, Math.PI * 2);
+          ctx.fillStyle = '#e0483d';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(255,255,255,.7)';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+        } else if (cellv && cellv.color) {
           ctx.fillStyle = COLOR_CSS[cellv.color] || '#888';
           ctx.globalAlpha = cellv.unknown ? 0.4 : 1;
           ctx.fillRect(x + 1, y + 1, size - 3, size - 3);
@@ -1573,6 +1876,21 @@
             ctx.lineWidth = 2;
             ctx.strokeRect(x + 3, y + 3, size - 7, size - 7);
           }
+          if (cellv.lock) {
+            ctx.strokeStyle = 'rgba(20,20,24,.9)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(x + 3, y + 3);
+            ctx.lineTo(x + size - 3, y + size - 3);
+            ctx.moveTo(x + size - 3, y + 3);
+            ctx.lineTo(x + 3, y + size - 3);
+            ctx.stroke();
+          }
+          if (cellv.blocker === 'jelly') {
+            ctx.strokeStyle = '#7fd9ff';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 1.5, y + 1.5, size - 4, size - 4);
+          }
         } else if (cellv && cellv.special === 'bomb') {
           ctx.fillStyle = '#111';
           ctx.fillRect(x + 1, y + 1, size - 3, size - 3);
@@ -1585,9 +1903,14 @@
           ctx.fill();
         } else if (cellv && cellv.blocker && cellv.blocker !== 'none') {
           ctx.fillStyle = BLOCKER_CSS[cellv.blocker] || '#555';
-          ctx.globalAlpha = 0.55;
+          ctx.globalAlpha = 0.75;
           ctx.fillRect(x + 1, y + 1, size - 3, size - 3);
           ctx.globalAlpha = 1;
+          if (cellv.blocker === 'chocolate') {
+            ctx.strokeStyle = '#ff9c5a';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 2, y + 2, size - 5, size - 5);
+          }
         }
       }
     }
@@ -1775,6 +2098,11 @@
     var status = panel.querySelector('[data-role=status]');
     var moveEl = panel.querySelector('[data-role=move]');
     var execBtn = panel.querySelector('[data-role=exec]');
+    var hudEl = panel.querySelector('[data-role=hud]');
+    if (hudEl) {
+      hudEl.textContent = hudText();
+      hudEl.setAttribute('data-pace', paceOf(STATE.plan, STATE.movesLeft));
+    }
 
     var text = STATE.status;
     if (STATE.running) text = 'running - ' + STATE.moves + ' moves';
@@ -1783,21 +2111,14 @@
     if (status) status.textContent = text;
 
     if (execBtn) {
-      execBtn.textContent = STATE.running ? '⏹ Stop' : '▶️ 2. Execute';
+      execBtn.textContent = STATE.running ? '⏹ Stop' : '▶️ Auto Win';
       execBtn.setAttribute('data-act', STATE.running ? 'stop' : 'exec');
     }
 
     var calBtn = panel.querySelector('[data-act=cal]');
     if (calBtn) calBtn.classList.toggle('on', STATE.calibration);
 
-    if (moveEl) {
-      var learned = STATE.learned;
-      var move = learned && learned.moves && learned.moves[0];
-      if (!learned) moveEl.textContent = 'no board learned';
-      else if (!move) moveEl.textContent = learned.grid.length + 'x' + learned.grid[0].length + ' - no valid move';
-      else moveEl.textContent = '(' + move.a.r + ',' + move.a.c + ') <-> (' + move.b.r + ',' + move.b.c + ')\n'
-        + 'score ' + move.score + ' - ' + move.kind;
-    }
+    if (moveEl) moveEl.textContent = movesText();
 
     var planEl = panel.querySelector('[data-role=plan]');
     if (planEl) planEl.textContent = planText();
@@ -1927,6 +2248,16 @@
     getMoves: function () { return (STATE.learned && STATE.learned.moves) || []; },
     setSpeed: function (name) { if (CONFIG.speeds[name]) CONFIG.speed = name; return CONFIG.speed; },
     calibrate: function (on) { setCalibration(on == null ? !STATE.calibration : on); return STATE.calibration; },
+    goals: function () { return STATE.goals; },
+    // Raw per-cell features of the last read. Used to tune the classifier.
+    stats: function () { return { cells: STATE.lastStats, dims: STATE.lastDims }; },
+    // The moves counter is drawn on the game canvas, so the bot cannot read it.
+    // Set it by hand after Learn: CCRush.setMoves(21).
+    setMoves: function (n) {
+      STATE.movesLeft = n == null || !isFinite(n) ? null : Math.max(0, Math.round(n));
+      render();
+      return STATE.movesLeft;
+    },
     plan: function (plies) {
       if (STATE.plan && plies == null) return STATE.plan;
       if (!STATE.learned) return null;

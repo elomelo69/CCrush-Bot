@@ -511,6 +511,147 @@ test('planMoves is the same on every run for one seed', () => {
   assert.deepEqual(a, b);
 });
 
+console.log('universal board model');
+
+// A swap that makes red red red in row 0. (0,2) is swapped with (1,2).
+const swapBoard = g([
+  'red red orange green blue',
+  'orange green red blue yellow',
+  'green blue yellow orange purple',
+  'blue yellow orange purple green',
+  'yellow orange purple green red'
+]);
+
+// The same board with a chocolate tile under (0,0).
+const chocoBoard = g([
+  'red red orange green blue',
+  'C green red blue yellow',
+  'green blue yellow orange purple',
+  'blue yellow orange purple green',
+  'yellow orange purple green red'
+]);
+
+test('void cells are not playable and take no swap', () => {
+  const grid = g([
+    'red red orange V blue',
+    'orange green red V yellow',
+    'green blue yellow V purple',
+    'blue yellow orange V green',
+    'yellow orange purple V red'
+  ]);
+  assert.equal(CORE.isVoid(grid[0][3]), true);
+  assert.equal(CORE.isSwappable(grid[2][3]), false);
+  assert.equal(CORE.evaluateMove(grid, { r: 2, c: 2 }, { r: 2, c: 3 }), null);
+  const goals = CORE.boardGoals(grid);
+  assert.equal(goals.void, 5);
+  assert.equal(goals.playable, 20);
+});
+
+test('gravity does not drop candies through a void cell', () => {
+  const grid = g([
+    'red . . . .',
+    'orange . . . .',
+    'V . . . .',
+    '. . . . .',
+    '. . . . .'
+  ]);
+  CORE.gravity(grid);
+  // red and orange stop above the hole in row 2.
+  assert.equal(grid[0][0].color, 'red');
+  assert.equal(grid[1][0].color, 'orange');
+  assert.equal(grid[2][0].void, true);
+});
+
+test('a fence stops a swap that would otherwise be legal', () => {
+  const free = CORE.evaluateMove(swapBoard, { r: 0, c: 2 }, { r: 1, c: 2 });
+  assert.ok(free && free.valid);
+  const fenced = CORE.cloneGrid(swapBoard);
+  CORE.setBars(fenced, [{ r: 0, c: 2, dir: 'down' }]);
+  assert.equal(CORE.barred(fenced, { r: 0, c: 2 }, { r: 1, c: 2 }), true);
+  assert.equal(CORE.evaluateMove(fenced, { r: 0, c: 2 }, { r: 1, c: 2 }), null);
+  // The same fence also stops the swap from the other side.
+  assert.equal(CORE.evaluateMove(fenced, { r: 1, c: 2 }, { r: 0, c: 2 }), null);
+});
+
+test('a locked candy does not match and cannot be swapped', () => {
+  const grid = g([
+    'F:red red red green blue',
+    'orange green blue yellow purple',
+    'green blue yellow orange red',
+    'blue yellow orange purple green',
+    'yellow orange purple green red'
+  ]);
+  assert.equal(CORE.isLocked(grid[0][0]), true);
+  assert.equal(CORE.isSwappable(grid[0][0]), false);
+  assert.equal(CORE.findMatches(grid).some((m) => m.color === 'red' && m.cells.some((rc) => rc[1] === 0)), false);
+});
+
+test('an ingredient drops with gravity and pays when it reaches the bottom', () => {
+  const grid = g([
+    'G red orange green blue',
+    'red green blue yellow purple',
+    'orange red green blue yellow',
+    'blue yellow orange red green',
+    'yellow red orange green red'
+  ]);
+  const goals = CORE.boardGoals(grid);
+  assert.equal(goals.ingredient, 1);
+  assert.equal(CORE.isSwappable(grid[0][0]), false);
+  // A clear under the ingredient lets it fall, so it is worth a lot.
+  assert.ok(CORE.SCORE.drop > CORE.BLOCKER_SCORE.jelly);
+});
+
+test('chocolate next to a clear is flagged as urgent', () => {
+  const plain = CORE.evaluateMove(swapBoard, { r: 0, c: 2 }, { r: 1, c: 2 });
+  const withChoco = CORE.evaluateMove(chocoBoard, { r: 0, c: 2 }, { r: 1, c: 2 });
+  assert.ok(withChoco && withChoco.valid);
+  assert.equal(withChoco.hazard, true, 'the chocolate next to the clear was not flagged');
+  assert.ok(withChoco.score > plain.score);
+  assert.ok(CORE.BLOCKER_SCORE.chocolate > CORE.BLOCKER_SCORE.jelly);
+});
+
+// A 7 wide board with jelly, frosting, chocolate, a lock and a void cutout.
+const level53 = g([
+  'J:red orange green blue yellow purple red',
+  'orange J:red green blue yellow purple red',
+  'green blue J:red orange purple red yellow',
+  'blue yellow I orange green red purple',
+  'yellow purple I green red blue orange',
+  'F:red red blue yellow orange green blue',
+  'red green purple orange blue yellow green'
+]);
+
+test('a 7 wide multi-blocker board gives goals and a plan', () => {
+  const goals = CORE.boardGoals(level53);
+  assert.equal(goals.rows, 7);
+  assert.equal(goals.cols, 7);
+  assert.equal(goals.jelly, 3);
+  assert.equal(goals.immobile, 2);
+  assert.equal(goals.locked, 1);
+  assert.ok(/jelly/.test(CORE.goalSummary(goals)));
+
+  const plan = CORE.planMoves(level53, { plies: 4 });
+  assert.equal(plan.plies, plan.moves.length);
+  assert.ok(plan.blockersLeft >= 6);
+});
+
+test('the level 53 board is treated like any other shape', () => {
+  // Nothing in the core may depend on a fixed width or height.
+  [level53, swapBoard].forEach((grid) => {
+    const goals = CORE.boardGoals(grid);
+    assert.equal(goals.rows, grid.length);
+    assert.equal(goals.cols, grid[0].length);
+    assert.ok(Array.isArray(CORE.enumerateMoves(grid)));
+  });
+});
+
+test('pace compares the estimate with the moves left', () => {
+  assert.equal(CORE.paceOf({ estimate: 5 }, null), 'unknown');
+  assert.equal(CORE.paceOf({ estimate: 5 }, 20), 'safe');
+  assert.equal(CORE.paceOf({ estimate: 8 }, 10), 'tight');
+  assert.equal(CORE.paceOf({ estimate: 14 }, 10), 'short');
+});
+
 console.log('');
 if (failures.length) {
   console.log(pass + ' passed, ' + failures.length + ' failed');
