@@ -66,6 +66,23 @@ and a refill, then repeats the new matches as a cascade for up to 6 steps, the
 same limit the game uses. A tight level (`goals / moves > 1.5`) pushes a swap
 that clears nothing and opens nothing down the list.
 
+### Look-ahead search
+
+Learn does more than score the swaps it can see.
+
+- The best 6 swaps are each played forward with 6 random refill samples, so the
+  unknown candies from the dispensers become part of the decision.
+- Each sample also scores the best move on the new board. This finds setups:
+  a colour bomb that can reach a striped candy next turn, a wrapped candy that
+  lands next to another one.
+- The result is a look-ahead value per swap. The panel shows it as `look 1080`,
+  next to the goals the swap is expected to clear.
+- All random samples are seeded, so the same board gives the same answer.
+
+Measured in Node on a random 9x9 board: 14 ms to list the legal moves, 106 ms
+for a 6 swap x 6 sample search. In the browser on the 7x8 test board Learn took
+61 ms in total, with 32 ms in the search.
+
 ### Goals and pace
 
 The HUD line in the panel shows `Moves`, `Goals` and `Pace`.

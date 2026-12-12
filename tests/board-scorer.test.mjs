@@ -738,6 +738,62 @@ test('a tight level pushes a useless match down the list', () => {
   assert.ok(tight[0].score >= loose[0].score - 220);
 });
 
+console.log('lookahead search');
+
+const comboBoard = g([
+  'B H:red orange green yellow blue',
+  'red green blue yellow purple red',
+  'orange blue green red yellow purple',
+  'green yellow purple blue orange red',
+  'blue red yellow purple green orange',
+  'yellow purple orange red blue green'
+]);
+
+test('the search returns ranked moves with a goal delta', () => {
+  const res = CORE.searchMoves(level53, { beam: 5, samples: 4 });
+  assert.ok(res.length >= 1);
+  assert.ok(res.length <= 5);
+  res.forEach((r) => {
+    assert.ok(r.move && r.move.a && r.move.b);
+    assert.equal(typeof r.expected, 'number');
+    assert.equal(typeof r.goalDelta, 'number');
+    assert.ok(r.samples >= 1);
+  });
+});
+
+test('a bomb and a striped candy next to each other come first', () => {
+  const res = CORE.searchMoves(comboBoard, { beam: 6, samples: 4 });
+  assert.ok(res.length >= 1);
+  assert.match(res[0].move.kind, /color bomb/);
+});
+
+test('the search is deterministic for the same board', () => {
+  const a = CORE.searchMoves(level53, { beam: 4, samples: 3 });
+  const b = CORE.searchMoves(level53, { beam: 4, samples: 3 });
+  assert.equal(a.length, b.length);
+  a.forEach((r, i) => {
+    assert.equal(r.expected, b[i].expected);
+    assert.equal(r.move.a.r, b[i].move.a.r);
+    assert.equal(r.move.a.c, b[i].move.a.c);
+  });
+});
+
+test('the search stops inside its time budget', () => {
+  const start = Date.now();
+  const res = CORE.searchMoves(level53, { beam: 8, samples: 12, budgetMs: 1 });
+  const ms = Date.now() - start;
+  assert.ok(res.length >= 1, 'a budget search still returns the first move');
+  assert.ok(ms < 1500, 'the budget was not respected: ' + ms + 'ms');
+});
+
+test('the search is fast enough for the panel', () => {
+  const start = Date.now();
+  CORE.searchMoves(level53, { beam: 6, samples: 6 });
+  const ms = Date.now() - start;
+  console.log('       (6 beam x 6 samples on a 7x7 board: ' + ms + 'ms)');
+  assert.ok(ms < 3000, 'the search is too slow: ' + ms + 'ms');
+});
+
 console.log('');
 if (failures.length) {
   console.log(pass + ' passed, ' + failures.length + ' failed');

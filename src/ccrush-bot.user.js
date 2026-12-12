@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ccrush bot
 // @namespace    https://github.com/elomelo69/CCrush-Bot
-// @version      1.5.0
+// @version      1.6.0
 // @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
 // @author       elomelo69
 // @homepageURL  https://github.com/elomelo69/CCrush-Bot
@@ -874,6 +874,61 @@
     };
   }
 
+  // ---- lookahead search -------------------------------------------------
+
+  // Beam search with random refill samples. The new candies from the
+  // dispensers are unknown, so each candidate swap is played forward with a
+  // seeded random refill, and the best move on that new board is counted too.
+  // That finds setups: two colour bombs next to each other, a striped candy
+  // under a wrapped one, and so on.
+  function searchMoves(grid, opts) {
+    var o = opts || {};
+    var beam = o.beam == null ? 6 : o.beam;
+    var samples = o.samples == null ? 6 : o.samples;
+    var budget = o.budgetMs == null ? 900 : o.budgetMs;
+    var deadline = Date.now() + budget;
+    var weight = o.lookWeight == null ? 0.55 : o.lookWeight;
+
+    var moves = rankMoves(grid, { movesLeft: o.movesLeft });
+    if (!moves.length) return [];
+    var before = boardGoals(grid);
+    var out = [];
+    var limit = Math.min(moves.length, beam);
+
+    for (var i = 0; i < limit; i++) {
+      var move = moves[i];
+      // The goal delta of the move itself, on a fixed seed so the panel text
+      // does not change between two reads of the same board.
+      var base = simulateMove(grid, move, makeRng(4242));
+      var goalDelta = before.total - boardGoals(base).total;
+
+      var sum = 0, n = 0;
+      for (var s = 0; s < samples; s++) {
+        if (Date.now() > deadline) break;
+        var rand = makeRng(1000 + i * 97 + s * 13);
+        var next = s === 0 ? base : simulateMove(grid, move, rand);
+        var after = boardGoals(next).total;
+        var gain = Math.max(0, before.total - after);
+        var reply = enumerateMoves(next);
+        var look = reply.length ? reply[0].score : 0;
+        sum += move.score + 45 * gain + weight * look;
+        n++;
+      }
+
+      out.push({
+        move: move,
+        goalDelta: goalDelta,
+        expected: Math.round(n ? sum / n : move.score),
+        samples: n
+      });
+    }
+
+    out.sort(function (a, b) {
+      return b.expected - a.expected || b.move.score - a.move.score;
+    });
+    return out;
+  }
+
   // Compare the rough move count with the moves the level still gives.
   function paceOf(plan, movesLeft) {
     if (!plan || plan.estimate == null || movesLeft == null || !isFinite(movesLeft)) return 'unknown';
@@ -969,6 +1024,7 @@
     boardGoals: boardGoals,
     goalSummary: goalSummary,
     paceOf: paceOf,
+    searchMoves: searchMoves,
     makeRng: makeRng,
     gravity: gravity,
     countBlockers: countBlockers,
@@ -1001,6 +1057,9 @@
     maxMoves: 300,
     minSide: 18,
     readHud: true,
+    searchBeam: 6,
+    searchSamples: 6,
+    searchBudgetMs: 900,
     manual: null
   };
 
@@ -1737,10 +1796,22 @@
       }
 
       var moves = rankMoves(read.grid, { movesLeft: STATE.movesLeft });
+      // Look one move ahead with random refills, so a swap that sets up a big
+      // play next turn beats a bigger swap that leaves nothing.
+      var t0 = Date.now();
+      var search = searchMoves(read.grid, {
+        movesLeft: STATE.movesLeft,
+        beam: CONFIG.searchBeam,
+        samples: CONFIG.searchSamples,
+        budgetMs: CONFIG.searchBudgetMs
+      });
+      STATE.searchMs = Date.now() - t0;
+      if (search.length) moves = search.map(function (x) { return x.move; });
       STATE.learned = {
         grid: read.grid,
         board: read.board,
         moves: moves,
+        search: search,
         goals: read.goals,
         plan: planMoves(read.grid, { plies: 5 }),
         signature: read.board.signature,
@@ -1971,17 +2042,24 @@
     return 'plan (rough)\n' + lines.join('\n');
   }
 
-  // The three best swaps, labelled Best, Alt and Safe.
+  // The three best swaps, labelled Best, Alt and Safe. Each line shows the
+  // goal change and the look-ahead value of the swap.
   function movesText() {
     var learned = STATE.learned;
     if (!learned) return 'no board learned';
     var moves = learned.moves || [];
     if (!moves.length) return 'no legal move on this board';
+    var search = learned.search || [];
     var label = ['1. Best', '2. Alt ', '3. Safe'];
     return moves.slice(0, 3).map(function (m, i) {
+      var hit = search[i];
       var tag = m.hazard ? ' [!chocolate]' : m.dropped ? ' [!drop]' : m.unlocked ? ' [!unlock]' : '';
+      var extra = '';
+      if (hit) {
+        extra = ' - goals ' + hit.goalDelta + ' - look ' + hit.expected;
+      }
       return label[i] + ': (' + m.a.r + ',' + m.a.c + ') <-> (' + m.b.r + ',' + m.b.c + ')\n'
-        + '   ' + m.kind + ' - score ' + m.score + tag;
+        + '   ' + m.kind + ' - score ' + m.score + extra + tag;
     }).join('\n');
   }
 
@@ -2543,6 +2621,10 @@
     setSpeed: function (name) { if (CONFIG.speeds[name]) CONFIG.speed = name; return CONFIG.speed; },
     calibrate: function (on) { setCalibration(on == null ? !STATE.calibration : on); return STATE.calibration; },
     goals: function () { return STATE.goals; },
+    search: function (opts) {
+      if (!STATE.learned) return [];
+      return searchMoves(STATE.learned.grid, opts || { movesLeft: STATE.movesLeft });
+    },
     // Raw per-cell features of the last read. Used to tune the classifier.
     stats: function () { return { cells: STATE.lastStats, dims: STATE.lastDims }; },
     // The moves counter is drawn on the game canvas, so the bot cannot read it.

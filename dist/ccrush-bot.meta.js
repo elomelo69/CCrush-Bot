@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ccrush bot
 // @namespace    https://github.com/elomelo69/CCrush-Bot
-// @version      1.5.0
+// @version      1.6.0
 // @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
 // @author       elomelo69
 // @homepageURL  https://github.com/elomelo69/CCrush-Bot
