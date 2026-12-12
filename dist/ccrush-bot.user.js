@@ -1,0 +1,1662 @@
+// ==UserScript==
+// @name         ccrush bot
+// @namespace    https://github.com/elomelo69/CCrush-Bot
+// @version      1.1.2
+// @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
+// @author       elomelo69
+// @homepageURL  https://github.com/elomelo69/CCrush-Bot
+// @supportURL   https://github.com/elomelo69/CCrush-Bot/issues
+// @updateURL    https://raw.githubusercontent.com/elomelo69/CCrush-Bot/main/dist/ccrush-bot.meta.js
+// @downloadURL  https://raw.githubusercontent.com/elomelo69/CCrush-Bot/main/dist/ccrush-bot.user.js
+// @match        *://*.facebook.com/*
+// @match        *://facebook.com/*
+// @match        *://*.king.com/*
+// @match        *://*.candycrush.com/*
+// @match        *://*.candycrushsaga.com/*
+// @match        *://*.candycrushsodasaga.com/*
+// @run-at       document-start
+// @grant        none
+// ==/UserScript==
+// Build: 1.1.2 on 2026-12-12 03:09:15 UTC (sha256:42aa5fa7b6976396)
+
+
+'use strict';
+
+/* ccrush bot - learn first, then execute.
+ *
+ * Two phases:
+ *   1. Learn  - read the board from the game canvas, rebuild the grid, score
+ *               every legal swap, show the best move in a small preview.
+ *   2. Execute - swap one candy with a real pointer drag, wait for the board
+ *               to settle, learn again, and repeat. Stops on any bad state.
+ *
+ * The board logic in the "pure core" block below has no DOM dependency and is
+ * exported when the file runs under Node (see tests/board-scorer.test.mjs).
+ */
+(function () {
+  // ---------------------------------------------------------------------
+  // Pure core: no DOM, no timers. Unit tested.
+  // ---------------------------------------------------------------------
+
+  var COLORS = ['red', 'orange', 'yellow', 'green', 'blue', 'purple'];
+
+  // Reference hues (degrees) used to name a colour cluster.
+  var HUE_REF = { red: 355, orange: 25, yellow: 52, green: 110, blue: 215, purple: 285 };
+
+  var SCORE = {
+    match: 60,        // base for any swap that clears something
+    perCell: 45,      // each cleared candy
+    blocker: 90,      // each cleared blocker (jelly, icing, chocolate, licorice)
+    groupExtra: 40,   // each extra match group in the same swap
+    striped: 140,     // creates a striped candy
+    wrapped: 240,     // creates a wrapped candy
+    bomb: 420,        // creates a colour bomb
+    specialClear: 80, // clears an existing special candy
+    bombCandy: 900,   // colour bomb + normal candy
+    bombSpecial: 1400,// colour bomb + striped or wrapped
+    bombBomb: 6000    // colour bomb + colour bomb
+  };
+
+  function normHue(h) {
+    var x = h % 360;
+    return x < 0 ? x + 360 : x;
+  }
+
+  function hueDist(a, b) {
+    if (a == null || b == null) return 180;
+    var d = Math.abs(normHue(a) - normHue(b)) % 360;
+    return d > 180 ? 360 - d : d;
+  }
+
+  function nearestColor(hue) {
+    var best = COLORS[0], bestD = 999;
+    for (var i = 0; i < COLORS.length; i++) {
+      var d = hueDist(hue, HUE_REF[COLORS[i]]);
+      if (d < bestD) { bestD = d; best = COLORS[i]; }
+    }
+    return best;
+  }
+
+  function cell(color, opts) {
+    var o = opts || {};
+    return {
+      color: color || null,
+      special: o.special || 'none',
+      blocker: o.blocker || 'none',
+      unknown: !!o.unknown,
+      hue: o.hue == null ? null : o.hue
+    };
+  }
+
+  function isCandy(c) { return !!(c && c.color); }
+
+  function cloneGrid(grid) {
+    return grid.map(function (row) {
+      return row.map(function (c) {
+        return { color: c.color, special: c.special, blocker: c.blocker, unknown: c.unknown, hue: c.hue };
+      });
+    });
+  }
+
+  // Build a grid from shorthand tokens (used by tests and by the manual grid).
+  //   'red'  normal candy       'H:red' horizontal striped
+  //   'V:red' vertical striped  'W:red' wrapped
+  //   'B'    colour bomb        'J:red' jelly under a red candy
+  //   '.'    empty              'I' icing   'C' chocolate   'L' licorice
+  function mkGrid(spec) {
+    return spec.map(function (line) {
+      return line.trim().split(/\s+/).map(function (token) {
+        if (token === '.' || token === '_') return cell(null);
+        if (token === 'I') return cell(null, { blocker: 'icing' });
+        if (token === 'C') return cell(null, { blocker: 'chocolate' });
+        if (token === 'L') return cell(null, { blocker: 'licorice' });
+        if (token === 'B') return cell(null, { special: 'bomb' });
+        var parts = token.split(':');
+        if (parts.length === 1) return cell(parts[0]);
+        var kind = parts[0], color = parts[1];
+        if (kind === 'H') return cell(color, { special: 'hstripe' });
+        if (kind === 'V') return cell(color, { special: 'vstripe' });
+        if (kind === 'W') return cell(color, { special: 'wrapped' });
+        if (kind === 'J') return cell(color, { blocker: 'jelly' });
+        return cell(color);
+      });
+    });
+  }
+
+  function findRuns(grid) {
+    var rows = grid.length, cols = grid[0].length, runs = [];
+    var r, c;
+    for (r = 0; r < rows; r++) {
+      c = 0;
+      while (c < cols) {
+        var start = grid[r][c];
+        if (!isCandy(start)) { c++; continue; }
+        var e = c;
+        while (e + 1 < cols && isCandy(grid[r][e + 1]) && grid[r][e + 1].color === start.color) e++;
+        if (e - c + 1 >= 3) {
+          var hCells = [];
+          for (var i = c; i <= e; i++) hCells.push([r, i]);
+          runs.push({ dir: 'h', color: start.color, cells: hCells });
+        }
+        c = e + 1;
+      }
+    }
+    for (c = 0; c < cols; c++) {
+      r = 0;
+      while (r < rows) {
+        var top = grid[r][c];
+        if (!isCandy(top)) { r++; continue; }
+        var b = r;
+        while (b + 1 < rows && isCandy(grid[b + 1][c]) && grid[b + 1][c].color === top.color) b++;
+        if (b - r + 1 >= 3) {
+          var vCells = [];
+          for (var j = r; j <= b; j++) vCells.push([j, c]);
+          runs.push({ dir: 'v', color: top.color, cells: vCells });
+        }
+        r = b + 1;
+      }
+    }
+    return runs;
+  }
+
+  // Merge runs that share a cell into one match group, then name its shape.
+  function groupRuns(runs) {
+    var parent = runs.map(function (_, i) { return i; });
+    function find(i) { return parent[i] === i ? i : (parent[i] = find(parent[i])); }
+    function union(i, j) { var a = find(i), b = find(j); if (a !== b) parent[b] = a; }
+
+    var owners = new Map();
+    runs.forEach(function (run, i) {
+      run.cells.forEach(function (rc) {
+        var k = rc[0] + ',' + rc[1];
+        if (owners.has(k)) {
+          var j = owners.get(k);
+          if (runs[j].color === run.color) union(i, j);
+        } else {
+          owners.set(k, i);
+        }
+      });
+    });
+
+    var buckets = new Map();
+    runs.forEach(function (run, i) {
+      var root = find(i);
+      if (!buckets.has(root)) buckets.set(root, []);
+      buckets.get(root).push(run);
+    });
+    return Array.from(buckets.values());
+  }
+
+  function makeGroup(color, runs) {
+    var seen = new Set(), cells = [];
+    var hasH = false, hasV = false, longest = null, maxLen = 0;
+    runs.forEach(function (run) {
+      if (run.dir === 'h' && run.cells.length >= 3) hasH = true;
+      if (run.dir === 'v' && run.cells.length >= 3) hasV = true;
+      if (run.cells.length > maxLen) { maxLen = run.cells.length; longest = run; }
+      run.cells.forEach(function (rc) {
+        var k = rc[0] + ',' + rc[1];
+        if (seen.has(k)) return;
+        seen.add(k);
+        cells.push([rc[0], rc[1]]);
+      });
+    });
+
+    var shape = 'line', creates = 'match', striped = null;
+    if (hasH && hasV) { shape = 'wrapped'; creates = 'wrapped'; }
+    else if (maxLen >= 5) { shape = 'line5'; creates = 'bomb'; }
+    else if (maxLen === 4) {
+      shape = 'line4';
+      creates = 'striped';
+      striped = longest && longest.dir === 'h' ? 'vstripe' : 'hstripe';
+    }
+
+    var at = { r: cells[0][0], c: cells[0][1] };
+    if (longest) {
+      var mid = longest.cells[Math.floor(longest.cells.length / 2)];
+      at = { r: mid[0], c: mid[1] };
+    }
+
+    return {
+      color: color,
+      cells: cells,
+      size: cells.length,
+      shape: shape,
+      creates: creates,
+      striped: striped,
+      at: at
+    };
+  }
+
+  function findMatches(grid) {
+    return groupRuns(findRuns(grid)).map(function (runs) {
+      return makeGroup(runs[0].color, runs);
+    });
+  }
+
+  function inBounds(grid, p) {
+    return !!p && p.r >= 0 && p.c >= 0 && p.r < grid.length && p.c < grid[0].length;
+  }
+
+  function evaluateMove(grid, a, b) {
+    if (!inBounds(grid, a) || !inBounds(grid, b)) return null;
+    if (Math.abs(a.r - b.r) + Math.abs(a.c - b.c) !== 1) return null;
+    var A = grid[a.r][a.c], B = grid[b.r][b.c];
+    if (!A || !B) return null;
+    if (!A.color && A.special !== 'bomb') return null;
+    if (!B.color && B.special !== 'bomb') return null;
+
+    var dir = b.c - a.c === 1 ? 'right' : b.c - a.c === -1 ? 'left' : b.r - a.r === 1 ? 'down' : 'up';
+    var base = { a: { r: a.r, c: a.c }, b: { r: b.r, c: b.c }, dir: dir };
+
+    var work = cloneGrid(grid);
+    work[a.r][a.c] = B;
+    work[b.r][b.c] = A;
+
+    var aBomb = A.special === 'bomb', bBomb = B.special === 'bomb';
+    if (aBomb || bBomb) {
+      if (aBomb && bBomb) {
+        var all = 0;
+        work.forEach(function (row) { row.forEach(function (c) { if (c && c.color) all++; }); });
+        return merge(base, { valid: true, score: SCORE.bombBomb, clears: all + 2, blockers: 0,
+          kind: 'color bomb + color bomb', creates: ['bomb'] });
+      }
+      var other = aBomb ? B : A;
+      if (!other.color) return merge(base, { valid: false, score: 0, clears: 0, blockers: 0, kind: 'no match', creates: [] });
+      if (other.special !== 'none') {
+        return merge(base, { valid: true, score: SCORE.bombSpecial, clears: 12, blockers: 0,
+          kind: 'color bomb + ' + other.special, creates: ['bomb'] });
+      }
+      var n = 0;
+      work.forEach(function (row) { row.forEach(function (c) { if (c && c.color === other.color) n++; }); });
+      return merge(base, { valid: true, score: SCORE.bombCandy + SCORE.perCell * n, clears: n + 1, blockers: 0,
+        kind: 'color bomb + candy', creates: ['bomb'] });
+    }
+
+    // Only matches that touch a swapped cell count as a move.
+    var groups = findMatches(work).filter(function (g) {
+      return g.cells.some(function (rc) {
+        return (rc[0] === a.r && rc[1] === a.c) || (rc[0] === b.r && rc[1] === b.c);
+      });
+    });
+    if (!groups.length) return merge(base, { valid: false, score: 0, clears: 0, blockers: 0, kind: 'no match', creates: [] });
+
+    var cleared = new Set();
+    groups.forEach(function (g) {
+      g.cells.forEach(function (rc) { cleared.add(rc[0] + ',' + rc[1]); });
+    });
+
+    var blockers = 0, specials = 0;
+    cleared.forEach(function (k) {
+      var p = k.split(',').map(Number);
+      var c = work[p[0]][p[1]];
+      if (c.blocker && c.blocker !== 'none') blockers++;
+      if (c.special && c.special !== 'none') specials++;
+    });
+
+    var score = SCORE.match + SCORE.perCell * cleared.size + SCORE.blocker * blockers
+      + SCORE.specialClear * specials + SCORE.groupExtra * (groups.length - 1);
+
+    var creates = groups.map(function (g) {
+      if (g.creates === 'striped') score += SCORE.striped;
+      else if (g.creates === 'wrapped') score += SCORE.wrapped;
+      else if (g.creates === 'bomb') score += SCORE.bomb;
+      return g.creates;
+    });
+
+    var kind = groups.map(function (g) {
+      return g.creates === 'match' ? 'match ' + g.size : g.creates;
+    }).join(' + ');
+
+    return merge(base, {
+      valid: true,
+      score: Math.round(score),
+      clears: cleared.size,
+      blockers: blockers,
+      kind: kind,
+      creates: creates,
+      groups: groups.length
+    });
+  }
+
+  function merge(base, extra) {
+    return Object.assign({}, base, extra);
+  }
+
+  function enumerateMoves(grid) {
+    var rows = grid.length, cols = grid[0].length, out = [];
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        if (c + 1 < cols) {
+          var m1 = evaluateMove(grid, { r: r, c: c }, { r: r, c: c + 1 });
+          if (m1 && m1.valid) out.push(m1);
+        }
+        if (r + 1 < rows) {
+          var m2 = evaluateMove(grid, { r: r, c: c }, { r: r + 1, c: c });
+          if (m2 && m2.valid) out.push(m2);
+        }
+      }
+    }
+    out.sort(function (x, y) { return y.score - x.score || y.clears - x.clears; });
+    return out;
+  }
+
+  function bestMove(grid) {
+    var moves = enumerateMoves(grid);
+    return moves.length ? moves[0] : null;
+  }
+
+  function hasAnyMove(grid) {
+    return enumerateMoves(grid).length > 0;
+  }
+
+  function boardSignature(grid) {
+    return grid.map(function (row) {
+      return row.map(function (c) {
+        if (!c) return '.';
+        if (c.special === 'bomb') return '*';
+        if (!c.color) return c.blocker && c.blocker !== 'none' ? '#' : '.';
+        var t = { none: '', hstripe: 'h', vstripe: 'v', wrapped: 'w' }[c.special] || '';
+        return c.color[0] + t;
+      }).join('');
+    }).join('/');
+  }
+
+  function validateBoard(grid, opts) {
+    var o = opts || {};
+    var reasons = [];
+    if (!Array.isArray(grid) || !grid.length || !Array.isArray(grid[0])) {
+      return { ok: false, reasons: ['no grid read'], rows: 0, cols: 0, unknown: 0, candy: 0 };
+    }
+    var rows = grid.length, cols = grid[0].length;
+    if (rows < 5 || cols < 5) reasons.push('grid too small: ' + rows + 'x' + cols);
+
+    var total = 0, unknown = 0, candy = 0;
+    grid.forEach(function (row) {
+      row.forEach(function (c) {
+        total++;
+        if (!c || c.unknown) unknown++;
+        if (c && c.color) candy++;
+      });
+    });
+
+    var maxUnknown = o.maxUnknown == null ? 0.35 : o.maxUnknown;
+    if (total && unknown / total > maxUnknown) {
+      reasons.push('too many unread cells: ' + Math.round((100 * unknown) / total) + '%');
+    }
+    if (!candy) reasons.push('no candy cells read');
+
+    return {
+      ok: reasons.length === 0,
+      reasons: reasons,
+      rows: rows,
+      cols: cols,
+      unknown: unknown,
+      candy: candy
+    };
+  }
+
+  // Cluster hues so a level tint does not break colour names.
+  function buildPalette(hues) {
+    var seeds = [355, 25, 52, 110, 215, 285];
+    if (!hues || !hues.length) {
+      return seeds.map(function (h) { return { hue: h, color: nearestColor(h), count: 0 }; });
+    }
+    var cents = seeds.slice();
+    for (var iter = 0; iter < 8; iter++) {
+      var acc = cents.map(function () { return { x: 0, y: 0, n: 0 }; });
+      hues.forEach(function (h) {
+        var bi = 0, bd = 999;
+        cents.forEach(function (c, i) {
+          var d = hueDist(h, c);
+          if (d < bd) { bd = d; bi = i; }
+        });
+        var rad = (h * Math.PI) / 180;
+        acc[bi].x += Math.cos(rad);
+        acc[bi].y += Math.sin(rad);
+        acc[bi].n++;
+      });
+      cents = cents.map(function (c, i) {
+        if (!acc[i].n) return c;
+        return normHue((Math.atan2(acc[i].y, acc[i].x) * 180) / Math.PI);
+      });
+    }
+    var counts = cents.map(function () { return 0; });
+    hues.forEach(function (h) {
+      var bi = 0, bd = 999;
+      cents.forEach(function (c, i) {
+        var d = hueDist(h, c);
+        if (d < bd) { bd = d; bi = i; }
+      });
+      counts[bi]++;
+    });
+    return cents
+      .map(function (c, i) { return { hue: c, color: nearestColor(c), count: counts[i] }; })
+      .filter(function (p) { return p.count > 0; });
+  }
+
+  function pickColor(hue, palette) {
+    if (hue == null) return null;
+    if (!palette || !palette.length) return nearestColor(hue);
+    var best = palette[0], bd = 999;
+    palette.forEach(function (p) {
+      var d = hueDist(hue, p.hue);
+      if (d < bd) { bd = d; best = p; }
+    });
+    return bd <= 70 ? best.color : nearestColor(hue);
+  }
+
+  var CORE = {
+    version: '1.0.0',
+    COLORS: COLORS,
+    HUE_REF: HUE_REF,
+    SCORE: SCORE,
+    normHue: normHue,
+    hueDist: hueDist,
+    nearestColor: nearestColor,
+    cell: cell,
+    mkGrid: mkGrid,
+    cloneGrid: cloneGrid,
+    findRuns: findRuns,
+    findMatches: findMatches,
+    evaluateMove: evaluateMove,
+    enumerateMoves: enumerateMoves,
+    bestMove: bestMove,
+    hasAnyMove: hasAnyMove,
+    boardSignature: boardSignature,
+    validateBoard: validateBoard,
+    buildPalette: buildPalette,
+    pickColor: pickColor
+  };
+
+  if (typeof module === 'object' && module && module.exports) {
+    module.exports = CORE;
+    return;
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+
+  // ---------------------------------------------------------------------
+  // Browser part
+  // ---------------------------------------------------------------------
+
+  var API_KEY = '__CCRUSH_BOT__';
+  if (window[API_KEY]) return;
+
+  var CONFIG = {
+    speed: 'normal',
+    speeds: {
+      fast: { settleMs: 4000, pollMs: 90, dragSteps: 3, moveDelayMs: 60, maxMisses: 3 },
+      normal: { settleMs: 8000, pollMs: 130, dragSteps: 6, moveDelayMs: 140, maxMisses: 3 },
+      safe: { settleMs: 12000, pollMs: 200, dragSteps: 10, moveDelayMs: 300, maxMisses: 2 }
+    },
+    maxMoves: 300,
+    minSide: 18,
+    manual: null
+  };
+
+  var STATE = {
+    running: false,
+    busy: false,
+    learned: null,
+    lastRead: null,
+    moves: 0,
+    lastStop: '',
+    lastError: '',
+    status: 'ready',
+    calibration: false,
+    overlayEl: null,
+    overlayDoc: null,
+    panel: null,
+    panelDoc: null,
+    hostDoc: null,
+    crossOrigin: 0,
+    url: location.href,
+    canvasEl: null,
+    timer: null,
+    tickCount: 0
+  };
+
+  var OVERLAY_ID = 'ccrush-overlay';
+
+  var COLOR_CSS = {
+    red: '#e33b3b', orange: '#f08a2a', yellow: '#f2d22e',
+    green: '#4cc44c', blue: '#3a7bf0', purple: '#a259d6'
+  };
+  var BLOCKER_CSS = { jelly: '#7fd9ff', icing: '#dfe9ff', chocolate: '#6b4326', licorice: '#2b2b2b' };
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function speedCfg() { return CONFIG.speeds[CONFIG.speed] || CONFIG.speeds.normal; }
+
+  function note(text) { console.log('[ccrush] ' + text); }
+
+  // ---- canvas discovery ------------------------------------------------
+
+  function absoluteRect(el, win) {
+    var r = el.getBoundingClientRect();
+    var x = r.left, y = r.top;
+    var w = win;
+    var guard = 0;
+    while (w && w !== w.parent && guard++ < 8) {
+      var fe = null;
+      try { fe = w.frameElement; } catch (e) { fe = null; }
+      if (!fe) break;
+      var fr = fe.getBoundingClientRect();
+      x += fr.left;
+      y += fr.top;
+      w = w.parent;
+    }
+    return { left: x, top: y, width: r.width, height: r.height };
+  }
+
+  function collect(win, out, depth) {
+    if (!win || depth > 6) return out;
+    var doc;
+    try { doc = win.document; } catch (e) { return out; }
+    if (!doc) return out;
+
+    var nodes = [];
+    try { nodes = doc.querySelectorAll('canvas'); } catch (e) { nodes = []; }
+    for (var i = 0; i < nodes.length; i++) {
+      var el = nodes[i];
+      if (el.id === 'ccrush-mini' || el.id === OVERLAY_ID) continue;
+      try { if (el.closest && el.closest('#ccrush-panel')) continue; } catch (e) { /* no closest() */ }
+      var r;
+      try { r = el.getBoundingClientRect(); } catch (e) { continue; }
+      if (r.width < 160 || r.height < 160) continue;
+      if (r.bottom < 0 || r.right < 0) continue;
+      out.push({ el: el, doc: doc, win: win, own: { left: r.left, top: r.top, width: r.width, height: r.height }, abs: absoluteRect(el, win) });
+    }
+
+    var frames = [];
+    try { frames = doc.querySelectorAll('iframe, frame'); } catch (e) { frames = []; }
+    for (var j = 0; j < frames.length; j++) {
+      var fw = null;
+      try { fw = frames[j].contentWindow; } catch (e) { fw = null; }
+      if (!fw) { STATE.crossOrigin++; continue; }
+      try {
+        if (!fw.document) { STATE.crossOrigin++; continue; }
+      } catch (e) {
+        STATE.crossOrigin++;
+        continue;
+      }
+      collect(fw, out, depth + 1);
+    }
+    return out;
+  }
+
+  function discover() {
+    STATE.crossOrigin = 0;
+    var list = collect(window, [], 0);
+    list.sort(function (a, b) {
+      return b.abs.width * b.abs.height - a.abs.width * a.abs.height;
+    });
+    return list;
+  }
+
+  // ---- compositing -----------------------------------------------------
+
+  function composite(list) {
+    var left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+    list.forEach(function (c) {
+      left = Math.min(left, c.abs.left);
+      top = Math.min(top, c.abs.top);
+      right = Math.max(right, c.abs.left + c.abs.width);
+      bottom = Math.max(bottom, c.abs.top + c.abs.height);
+    });
+
+    var w = Math.ceil(right - left), h = Math.ceil(bottom - top);
+    if (!isFinite(w) || !isFinite(h) || w < 80 || h < 80) throw new Error('canvas area is too small');
+    if (w * h > 12e6) throw new Error('canvas area is too large: ' + w + 'x' + h);
+
+    var doc = list[0].doc;
+    var cv = doc.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    var ctx = cv.getContext('2d', { willReadFrequently: true });
+    if (!ctx) throw new Error('cannot create a 2D context');
+
+    list.forEach(function (c) {
+      try {
+        ctx.drawImage(c.el, Math.round(c.abs.left - left), Math.round(c.abs.top - top),
+          Math.max(1, Math.round(c.abs.width)), Math.max(1, Math.round(c.abs.height)));
+      } catch (e) { /* a layer refused the draw; the others still count */ }
+    });
+    return { canvas: cv, ctx: ctx, left: left, top: top, width: w, height: h, doc: doc };
+  }
+
+  function readPixels(comp) {
+    var data;
+    try {
+      data = comp.ctx.getImageData(0, 0, comp.width, comp.height).data;
+    } catch (e) {
+      throw new Error('cannot read canvas pixels (tainted by a cross-origin image)');
+    }
+    if (!data || data.length < comp.width * comp.height * 4) throw new Error('canvas pixels are empty');
+    return data;
+  }
+
+  function rgbToHsl(r, g, b) {
+    r /= 255; g /= 255; b /= 255;
+    var max = Math.max(r, g, b), min = Math.min(r, g, b);
+    var l = (max + min) / 2, h = 0, s = 0;
+    if (max !== min) {
+      var d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = (g - b) / d + (g < b ? 6 : 0);
+      else if (max === g) h = (b - r) / d + 2;
+      else h = (r - g) / d + 4;
+      h *= 60;
+    }
+    return { h: normHue(h), s: s, l: l };
+  }
+
+  function saturation(r, g, b) {
+    var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+    if (mx === 0) return 0;
+    return (mx - mn) / mx;
+  }
+
+  // Playfield box: the rows and columns that hold colourful pixels.
+  function detectBox(data, W, H) {
+    var colHit = new Float32Array(W), rowHit = new Float32Array(H);
+    var step = 2, x, y;
+    for (y = 0; y < H; y += step) {
+      for (x = 0; x < W; x += step) {
+        var i = (y * W + x) * 4;
+        if (saturation(data[i], data[i + 1], data[i + 2]) > 0.32) {
+          colHit[x]++;
+          rowHit[y]++;
+        }
+      }
+    }
+    var colTotal = Math.ceil(H / step), rowTotal = Math.ceil(W / step);
+    var left = -1, right = -1, top = -1, bottom = -1;
+    for (x = 0; x < W; x++) {
+      if (colHit[x] / colTotal > 0.18) { if (left < 0) left = x; right = x; }
+    }
+    for (y = 0; y < H; y++) {
+      if (rowHit[y] / rowTotal > 0.18) { if (top < 0) top = y; bottom = y; }
+    }
+    if (left < 0 || top < 0 || right - left < 80 || bottom - top < 80) {
+      return { left: 0, top: 0, width: W, height: H, auto: false };
+    }
+    return { left: left, top: top, width: right - left + 1, height: bottom - top + 1, auto: true };
+  }
+
+  var OFFS = [0.15, 0.325, 0.5, 0.675, 0.85];
+
+  function sampleCell(data, W, H, box, rows, cols, r, c) {
+    var cw = box.width / cols, ch = box.height / rows;
+    var x0 = box.left + c * cw, y0 = box.top + r * ch;
+    var n = 0, colorful = 0, white = 0, rowWhite = 0, colWhite = 0, borderWhite = 0, centerWhite = 0;
+    var sx = 0, sy = 0, hues = [];
+
+    for (var i = 0; i < 5; i++) {
+      for (var j = 0; j < 5; j++) {
+        var px = Math.round(x0 + OFFS[j] * cw);
+        var py = Math.round(y0 + OFFS[i] * ch);
+        if (px < 0 || py < 0 || px >= W || py >= H) continue;
+        var k = (py * W + px) * 4;
+        var hsl = rgbToHsl(data[k], data[k + 1], data[k + 2]);
+        n++;
+        if (hsl.s > 0.32 && hsl.l > 0.18) {
+          colorful++;
+          var rad = (hsl.h * Math.PI) / 180;
+          sx += Math.cos(rad) * hsl.s;
+          sy += Math.sin(rad) * hsl.s;
+          hues.push(hsl.h);
+        }
+        var isWhite = hsl.s < 0.22 && hsl.l > 0.7;
+        if (isWhite) white++;
+        if (isWhite && i === 2) rowWhite++;
+        if (isWhite && j === 2) colWhite++;
+        if (isWhite && (i === 0 || i === 4 || j === 0 || j === 4)) borderWhite++;
+        if (isWhite && i === 2 && j === 2) centerWhite++;
+      }
+    }
+
+    var denom = Math.max(n, 1);
+    var hue = hues.length ? normHue((Math.atan2(sy, sx) * 180) / Math.PI) : null;
+    var far = 0;
+    if (hue != null) {
+      hues.forEach(function (h) { if (hueDist(h, hue) > 45) far++; });
+    }
+
+    return {
+      colorful: colorful / denom,
+      whiteRatio: white / denom,
+      rowWhite: rowWhite / 5,
+      colWhite: colWhite / 5,
+      borderWhite: borderWhite / 16,
+      centerWhite: centerWhite ? 1 : 0,
+      hue: hue,
+      spread: hues.length ? far / hues.length : 0
+    };
+  }
+
+  // Edge strength per column and per row. Candy borders give strong edges, so
+  // the true cell boundaries stand out from the inside of a candy.
+  function edgeProfiles(data, W, H) {
+    var cols = new Float32Array(W), rows = new Float32Array(H);
+    var x, y, i, j;
+    for (y = 0; y < H; y += 2) {
+      for (x = 1; x < W; x++) {
+        i = (y * W + x) * 4;
+        j = (y * W + x - 1) * 4;
+        cols[x] += Math.abs(data[i] - data[j]) + Math.abs(data[i + 1] - data[j + 1]) + Math.abs(data[i + 2] - data[j + 2]);
+      }
+    }
+    for (x = 0; x < W; x += 2) {
+      for (y = 1; y < H; y++) {
+        i = (y * W + x) * 4;
+        j = ((y - 1) * W + x) * 4;
+        rows[y] += Math.abs(data[i] - data[j]) + Math.abs(data[i + 1] - data[j + 1]) + Math.abs(data[i + 2] - data[j + 2]);
+      }
+    }
+    return { cols: cols, rows: rows };
+  }
+
+  function axisScore(profile, start, end, count) {
+    var sum = 0;
+    for (var k = start; k <= end; k++) sum += profile[k];
+    var mean = sum / Math.max(1, end - start + 1);
+    if (mean <= 0.0001) return 0;
+
+    var span = end - start;
+    var hits = 0, n = 0;
+    for (var b = 1; b < count; b++) {
+      var at = Math.round(start + (span * b) / count);
+      var best = 0;
+      for (var d = -7; d <= 7; d++) {
+        var p = at + d;
+        if (p >= start && p <= end && profile[p] > best) best = profile[p];
+      }
+      hits += best / mean;
+      n++;
+    }
+    return n ? hits / n : 0;
+  }
+
+  function bestAxis(profile, start, end) {
+    var best = null;
+    for (var count = 6; count <= 10; count++) {
+      if ((end - start) / count < CONFIG.minSide) continue;
+      var score = axisScore(profile, start, end, count);
+      if (!best || score > best.score) best = { count: count, score: score };
+    }
+    return best;
+  }
+
+  function pickGrid(data, W, H, box) {
+    var profiles = edgeProfiles(data, W, H);
+    var left = Math.round(box.left), right = Math.round(box.left + box.width) - 1;
+    var top = Math.round(box.top), bottom = Math.round(box.top + box.height) - 1;
+    var rows = bestAxis(profiles.rows, top, bottom);
+    var cols = bestAxis(profiles.cols, left, right);
+
+    var manual = CONFIG.manual && CONFIG.manual.rows && CONFIG.manual.cols;
+    var useRows = rows && rows.score > 1.15 ? rows.count : manual ? CONFIG.manual.rows : 0;
+    var useCols = cols && cols.score > 1.15 ? cols.count : manual ? CONFIG.manual.cols : 0;
+    if (!useRows || !useCols) throw new Error('cannot find a candy grid on this canvas');
+
+    var stats = [];
+    for (var r = 0; r < useRows; r++) {
+      for (var c = 0; c < useCols; c++) stats.push(sampleCell(data, W, H, box, useRows, useCols, r, c));
+    }
+
+    return {
+      rows: useRows,
+      cols: useCols,
+      stats: stats,
+      score: Math.round(((rows ? rows.score : 0) + (cols ? cols.score : 0)) * 100) / 100
+    };
+  }
+
+  function classifyStats(st, palette) {
+    if (st.colorful < 0.3) {
+      if (st.whiteRatio > 0.45) return cell(null, { blocker: 'icing' });
+      return cell(null);
+    }
+    if (st.spread > 0.55 && st.colorful > 0.6 && st.centerWhite < 0.6) {
+      return cell(null, { special: 'bomb' });
+    }
+    var color = pickColor(st.hue, palette);
+    if (st.borderWhite > 0.32 && st.centerWhite < 0.4 && st.colorful > 0.5 && color) {
+      return cell(color, { special: 'wrapped', hue: st.hue });
+    }
+    if (st.rowWhite > 0.5 && st.rowWhite >= st.colWhite && color) {
+      return cell(color, { special: 'hstripe', hue: st.hue });
+    }
+    if (st.colWhite > 0.5 && color) {
+      return cell(color, { special: 'vstripe', hue: st.hue });
+    }
+    var unknown = st.colorful < 0.42 || !color;
+    return cell(color, { unknown: unknown, hue: st.hue });
+  }
+
+  function readBoard() {
+    STATE.lastRead = null;
+    var list = discover();
+    if (!list.length) {
+      var why = STATE.crossOrigin
+        ? 'no canvas in this page. The game is in a cross-origin frame (' + STATE.crossOrigin + '). Open the game in its own tab.'
+        : 'no game canvas found yet. Start a level.';
+      throw new Error(why);
+    }
+
+    var comp = composite(list);
+    var data = readPixels(comp);
+    var box = CONFIG.manual && CONFIG.manual.box
+      ? CONFIG.manual.box
+      : detectBox(data, comp.width, comp.height);
+    if (box.width < 60 || box.height < 60) throw new Error('playfield is too small: ' + Math.round(box.width) + 'x' + Math.round(box.height));
+
+    var pick = pickGrid(data, comp.width, comp.height, box);
+    var palette = buildPalette(
+      pick.stats.filter(function (s) { return s.hue != null && s.colorful > 0.35; }).map(function (s) { return s.hue; })
+    );
+
+    var grid = [];
+    for (var r = 0; r < pick.rows; r++) {
+      var row = [];
+      for (var c = 0; c < pick.cols; c++) row.push(classifyStats(pick.stats[r * pick.cols + c], palette));
+      grid.push(row);
+    }
+
+    var out = {
+      grid: grid,
+      board: {
+        rows: pick.rows,
+        cols: pick.cols,
+        box: box,
+        palette: palette,
+        primary: list[0],
+        comp: comp,
+        crossOrigin: STATE.crossOrigin,
+        signature: boardSignature(grid)
+      }
+    };
+    STATE.lastRead = out;
+    return out;
+  }
+
+  // ---- execution -------------------------------------------------------
+
+  function cellCenterAbs(board, rc) {
+    var cw = board.box.width / board.cols;
+    var ch = board.box.height / board.rows;
+    return {
+      x: board.comp.left + board.box.left + (rc.c + 0.5) * cw,
+      y: board.comp.top + board.box.top + (rc.r + 0.5) * ch
+    };
+  }
+
+  function toDocPoint(abs, layer) {
+    var offX = layer.abs.left - layer.own.left;
+    var offY = layer.abs.top - layer.own.top;
+    return { x: abs.x - offX, y: abs.y - offY };
+  }
+
+  function makeEvent(doc, type, x, y, buttons) {
+    var view = doc.defaultView || window;
+    var base = {
+      bubbles: true, cancelable: true, composed: true,
+      clientX: x, clientY: y, screenX: x, screenY: y,
+      button: 0, buttons: buttons, relatedTarget: null
+    };
+    try {
+      if (type.indexOf('pointer') === 0) {
+        var PC = view.PointerEvent || (typeof PointerEvent === 'function' ? PointerEvent : null);
+        if (PC) {
+          return new PC(type, {
+            bubbles: true, cancelable: true, composed: true,
+            clientX: x, clientY: y, screenX: x, screenY: y,
+            button: 0, buttons: buttons, pointerId: 1, pointerType: 'mouse',
+            isPrimary: true, width: 1, height: 1, pressure: buttons ? 0.5 : 0
+          });
+        }
+        type = type.replace('pointer', 'mouse');
+      }
+      var MC = view.MouseEvent || MouseEvent;
+      return new MC(type, base);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function fire(doc, x, y, type, buttons) {
+    var el = null;
+    try { el = doc.elementFromPoint(x, y); } catch (e) { el = null; }
+    if (!el) el = doc.body || doc.documentElement;
+    if (!el) return;
+    var ev = makeEvent(doc, type, x, y, buttons);
+    if (!ev) return;
+    try { el.dispatchEvent(ev); } catch (e) { /* a listener blocked the event */ }
+  }
+
+  async function dragSwap(board, a, b) {
+    var cfg = speedCfg();
+    var doc = board.primary.doc;
+    var p1 = toDocPoint(cellCenterAbs(board, a), board.primary);
+    var p2 = toDocPoint(cellCenterAbs(board, b), board.primary);
+    if (!isFinite(p1.x) || !isFinite(p1.y) || !isFinite(p2.x) || !isFinite(p2.y)) {
+      throw new Error('bad cell coordinates');
+    }
+
+    fire(doc, p1.x, p1.y, 'pointerover', 0);
+    fire(doc, p1.x, p1.y, 'pointermove', 0);
+    fire(doc, p1.x, p1.y, 'pointerdown', 1);
+    fire(doc, p1.x, p1.y, 'mousedown', 1);
+
+    for (var i = 1; i <= cfg.dragSteps; i++) {
+      var t = i / cfg.dragSteps;
+      var x = p1.x + (p2.x - p1.x) * t;
+      var y = p1.y + (p2.y - p1.y) * t;
+      fire(doc, x, y, 'pointermove', 1);
+      fire(doc, x, y, 'mousemove', 1);
+      await sleep(12);
+    }
+
+    fire(doc, p2.x, p2.y, 'pointerup', 0);
+    fire(doc, p2.x, p2.y, 'mouseup', 0);
+    fire(doc, p2.x, p2.y, 'click', 0);
+    await sleep(30);
+  }
+
+  // Read the board until the pixels stop changing.
+  async function waitSettle(board, cfg) {
+    var start = Date.now();
+    var last = board.signature;
+    var stable = 0;
+    var current = board;
+
+    while (Date.now() - start < cfg.settleMs) {
+      if (!STATE.running && !STATE.busy) throw new Error('stopped');
+      await sleep(cfg.pollMs);
+      var next;
+      try {
+        next = readBoard();
+      } catch (e) {
+        throw new Error('board lost while settling: ' + e.message);
+      }
+      current = next.board;
+      if (next.board.signature === last) stable++;
+      else { stable = 0; last = next.board.signature; }
+      if (stable >= 2 && Date.now() - start > cfg.pollMs * 3) return next;
+    }
+    throw new Error('board did not settle in ' + Math.round(cfg.settleMs / 1000) + 's');
+  }
+
+  function learn() {
+    try {
+      var read = readBoard();
+      var check = validateBoard(read.grid);
+      if (!check.ok) throw new Error(check.reasons.join('; '));
+
+      var moves = enumerateMoves(read.grid);
+      STATE.learned = {
+        grid: read.grid,
+        board: read.board,
+        moves: moves,
+        signature: read.board.signature,
+        at: Date.now()
+      };
+      STATE.canvasEl = read.board.primary.el;
+      STATE.lastError = '';
+      STATE.lastStop = moves.length ? '' : 'no valid move on this board';
+      STATE.status = moves.length
+        ? 'learned ' + read.board.rows + 'x' + read.board.cols + ' - ' + moves.length + ' moves'
+        : 'learned ' + read.board.rows + 'x' + read.board.cols + ' - no moves';
+      note(STATE.status);
+      render();
+      return STATE.learned;
+    } catch (e) {
+      STATE.lastError = String((e && e.message) || e);
+      STATE.learned = null;
+      STATE.status = 'learn failed: ' + STATE.lastError;
+      note(STATE.status);
+      render();
+      return null;
+    }
+  }
+
+  async function executeMove(move, learned) {
+    var cfg = speedCfg();
+    var before = learned.signature;
+
+    await dragSwap(learned.board, move.a, move.b);
+    await sleep(cfg.moveDelayMs);
+
+    var settled;
+    try {
+      settled = await waitSettle(learned.board, cfg);
+    } catch (e) {
+      if (String(e.message) === 'stopped') throw e;
+      // One retry: a miss can come from a popup or a dropped pointer event.
+      await sleep(400);
+      await dragSwap(learned.board, move.a, move.b);
+      await sleep(cfg.moveDelayMs + 120);
+      settled = await waitSettle(learned.board, cfg);
+    }
+
+    if (settled.board.signature === before) {
+      throw new Error('the board did not change after the swap');
+    }
+
+    STATE.moves++;
+    STATE.learned = null;
+    STATE.lastRead = null;
+    STATE.status = 'move ' + STATE.moves + ' done';
+    render();
+    return settled;
+  }
+
+  function stop(reason) {
+    STATE.running = false;
+    STATE.busy = false;
+    STATE.lastStop = reason || 'stopped';
+    STATE.status = 'stopped: ' + STATE.lastStop;
+    note(STATE.status);
+    render();
+  }
+
+  async function oneMove() {
+    if (STATE.running || STATE.busy) return;
+    STATE.busy = true;
+    STATE.lastStop = '';
+    STATE.lastError = '';
+    try {
+      var learned = learn();
+      if (!learned) return;
+      var move = learned.moves[0];
+      if (!move) { stop('no valid move'); return; }
+      STATE.status = 'one move: ' + move.kind;
+      render();
+      await executeMove(move, learned);
+      STATE.status = 'one move done';
+    } catch (e) {
+      STATE.lastError = String((e && e.message) || e);
+      STATE.status = 'one move failed: ' + STATE.lastError;
+      note(STATE.status);
+    } finally {
+      STATE.busy = false;
+      render();
+    }
+  }
+
+  async function run() {
+    if (STATE.running) return;
+    STATE.running = true;
+    STATE.busy = true;
+    STATE.moves = 0;
+    STATE.lastStop = '';
+    STATE.lastError = '';
+    STATE.url = location.href;
+    note('execute started');
+    var cfg = speedCfg();
+    var misses = 0;
+
+    try {
+      while (STATE.running) {
+        if (STATE.moves >= CONFIG.maxMoves) { stop('move limit reached (' + CONFIG.maxMoves + ')'); return; }
+
+        var learned = STATE.learned;
+        if (!learned) {
+          learned = learn();
+          if (!learned) {
+            misses++;
+            if (misses >= cfg.maxMisses) { stop('cannot read the board: ' + STATE.lastError); return; }
+            await sleep(700);
+            continue;
+          }
+        }
+
+        var move = learned.moves[0];
+        if (!move) { stop('no valid move'); return; }
+
+        STATE.status = 'executing - best ' + move.score + ' (' + move.kind + ')';
+        render();
+        try {
+          await executeMove(move, learned);
+          misses = 0;
+        } catch (e) {
+          if (!STATE.running) return;
+          misses++;
+          STATE.lastError = String((e && e.message) || e);
+          if (misses >= cfg.maxMisses) { stop(STATE.lastError); return; }
+          await sleep(500);
+        }
+
+        if (location.href !== STATE.url) { stop('page changed'); return; }
+      }
+    } finally {
+      STATE.running = false;
+      STATE.busy = false;
+      render();
+    }
+  }
+
+  // ---- panel -----------------------------------------------------------
+
+  var CSS = [
+    '#ccrush-panel{position:fixed;right:12px;bottom:12px;z-index:2147483647;width:196px;',
+    'font:11px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#eef4ff;',
+    'background:rgba(14,17,24,.96);border:1px solid #28d7ff;border-radius:10px;',
+    'padding:8px 9px;box-shadow:0 8px 26px rgba(0,0,0,.55);text-align:left}',
+    '#ccrush-panel .ccr-head{display:flex;align-items:center;gap:6px;margin-bottom:5px}',
+    '#ccrush-panel .ccr-title{color:#28d7ff;font-weight:700;font-size:12px;flex:1}',
+    '#ccrush-panel .ccr-status{opacity:.9;margin-bottom:6px;min-height:28px;word-break:break-word}',
+    '#ccrush-panel .ccr-row{display:flex;gap:4px;margin-bottom:4px}',
+    '#ccrush-panel button{font:11px/1 system-ui,sans-serif;padding:6px 6px;border:1px solid #4a5568;',
+    'border-radius:6px;background:#1f2733;color:#fff;cursor:pointer;flex:1;white-space:nowrap}',
+    '#ccrush-panel button:hover{background:#2b3646;border-color:#28d7ff}',
+    '#ccrush-panel button[data-act=stop]{background:#7a1f1f;border-color:#ff6b6b}',
+    '#ccrush-panel button[data-act=cal].on{background:#0d2a33;border-color:#28d7ff;color:#28d7ff}',
+    '#ccrush-panel .ccr-min{flex:0 0 auto!important;padding:4px 7px!important}',
+    '#ccrush-panel select{flex:1;font:11px/1 system-ui,sans-serif;background:#1f2733;color:#fff;',
+    'border:1px solid #4a5568;border-radius:6px;padding:4px}',
+    '#ccrush-panel .ccr-mini{display:block;margin:4px auto 4px;border:1px solid #35405252;border-radius:6px;background:#0b0e13}',
+    '#ccrush-panel .ccr-move{font-size:10px;opacity:.85;word-break:break-word}',
+    '#ccrush-badge{position:fixed;right:12px;bottom:12px;z-index:2147483647;display:none;',
+    'font:700 11px/1 system-ui,sans-serif;padding:7px 9px;border:1px solid #28d7ff;border-radius:8px;',
+    'background:rgba(14,17,24,.96);color:#28d7ff;cursor:pointer}'
+  ].join('');
+
+  function panelDoc() { return STATE.hostDoc || document; }
+
+  function buildPanel() {
+    var doc = panelDoc();
+    if (doc.getElementById('ccrush-panel')) { STATE.panel = doc.getElementById('ccrush-panel'); return true; }
+    if (!doc.body) return false;
+
+    var style = doc.getElementById('ccrush-style');
+    if (!style) {
+      style = doc.createElement('style');
+      style.id = 'ccrush-style';
+      style.textContent = CSS;
+      (doc.head || doc.documentElement).appendChild(style);
+    }
+
+    var wrap = doc.createElement('div');
+    wrap.id = 'ccrush-panel';
+    wrap.innerHTML = [
+      '<div class="ccr-head"><span class="ccr-title">ccrush bot</span>',
+      '<button class="ccr-min" data-act="min" title="Hide panel">-</button></div>',
+      '<div class="ccr-status" data-role="status">ready</div>',
+      '<div class="ccr-row"><button data-act="learn">🔍 1. Learn</button></div>',
+      '<div class="ccr-row"><button data-act="exec" data-role="exec">▶️ 2. Execute</button>',
+      '<button data-act="one">💡 1 Move</button></div>',
+      '<div class="ccr-row"><select data-role="speed">',
+      '<option value="fast">Fast</option>',
+      '<option value="normal" selected>Normal</option>',
+      '<option value="safe">Safe</option></select>',
+      '<button class="ccr-min" data-act="cal" title="Show the read on the game canvas">🎯</button></div>',
+      '<canvas class="ccr-mini" id="ccrush-mini" width="150" height="150" style="width:150px;height:150px"></canvas>',
+      '<div class="ccr-move" data-role="move">no board learned</div>'
+    ].join('');
+    doc.body.appendChild(wrap);
+
+    var badge = doc.createElement('button');
+    badge.id = 'ccrush-badge';
+    badge.textContent = 'ccrush';
+    badge.title = 'Show ccrush bot';
+    badge.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      badge.style.display = 'none';
+      wrap.style.display = 'block';
+    });
+    doc.body.appendChild(badge);
+    STATE.panel = wrap;
+    STATE.panelDoc = doc;
+
+    wrap.addEventListener('click', function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest('button[data-act]') : null;
+      if (!btn) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      var act = btn.getAttribute('data-act');
+      if (act === 'min') {
+        wrap.style.display = 'none';
+        badge.style.display = 'block';
+        return;
+      }
+      if (act === 'learn') { if (STATE.running) return; learn(); }
+      if (act === 'exec' || act === 'stop') { if (STATE.running) stop('stop button'); else run(); }
+      if (act === 'one') { oneMove(); }
+      if (act === 'cal') { setCalibration(!STATE.calibration); }
+    }, true);
+
+    var sel = wrap.querySelector('[data-role=speed]');
+    sel.value = CONFIG.speed;
+    sel.addEventListener('change', function () {
+      CONFIG.speed = sel.value;
+      note('speed: ' + CONFIG.speed);
+    });
+
+    doc.addEventListener('keydown', function (ev) {
+      if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'l' || ev.key === 'L')) {
+        ev.preventDefault();
+        if (!STATE.running) learn();
+      } else if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 's' || ev.key === 'S')) {
+        ev.preventDefault();
+        if (STATE.running) stop('hotkey'); else run();
+      } else if (ev.key === 'Escape') {
+        if (!STATE.running && !STATE.busy) return;
+        ev.preventDefault();
+        stop('Escape');
+      }
+    }, true);
+
+    render();
+    return true;
+  }
+
+  function drawMini() {
+    var doc = panelDoc();
+    var cv = doc.getElementById('ccrush-panel');
+    if (!cv) return;
+    var mini = cv.querySelector('canvas');
+    if (!mini) return;
+    var ctx = mini.getContext('2d');
+    if (!ctx) return;
+
+    var learned = STATE.learned;
+    ctx.clearRect(0, 0, mini.width, mini.height);
+    ctx.fillStyle = '#0b0e13';
+    ctx.fillRect(0, 0, mini.width, mini.height);
+
+    if (!learned) {
+      ctx.fillStyle = 'rgba(238,244,255,.45)';
+      ctx.font = '11px system-ui,sans-serif';
+      ctx.textAlign = 'center';
+      ctx.fillText('press 1. Learn', mini.width / 2, mini.height / 2);
+      return;
+    }
+
+    var grid = learned.grid;
+    var rows = grid.length, cols = grid[0].length;
+    var size = Math.floor(Math.min((mini.width - 8) / cols, (mini.height - 8) / rows));
+    var ox = Math.floor((mini.width - size * cols) / 2);
+    var oy = Math.floor((mini.height - size * rows) / 2);
+    var move = learned.moves && learned.moves[0];
+
+    for (var r = 0; r < rows; r++) {
+      for (var c = 0; c < cols; c++) {
+        var cellv = grid[r][c];
+        var x = ox + c * size, y = oy + r * size;
+        ctx.fillStyle = '#1a2130';
+        ctx.fillRect(x, y, size - 1, size - 1);
+        if (cellv && cellv.color) {
+          ctx.fillStyle = COLOR_CSS[cellv.color] || '#888';
+          ctx.globalAlpha = cellv.unknown ? 0.4 : 1;
+          ctx.fillRect(x + 1, y + 1, size - 3, size - 3);
+          ctx.globalAlpha = 1;
+          if (cellv.special === 'hstripe' || cellv.special === 'vstripe') {
+            ctx.fillStyle = 'rgba(255,255,255,.85)';
+            if (cellv.special === 'hstripe') ctx.fillRect(x + 1, y + Math.floor(size / 2) - 1, size - 3, 2);
+            else ctx.fillRect(x + Math.floor(size / 2) - 1, y + 1, 2, size - 3);
+          } else if (cellv.special === 'wrapped') {
+            ctx.strokeStyle = 'rgba(255,255,255,.85)';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(x + 3, y + 3, size - 7, size - 7);
+          }
+        } else if (cellv && cellv.special === 'bomb') {
+          ctx.fillStyle = '#111';
+          ctx.fillRect(x + 1, y + 1, size - 3, size - 3);
+          var g = ctx.createRadialGradient(x + size / 2, y + size / 2, 1, x + size / 2, y + size / 2, size / 2);
+          g.addColorStop(0, '#fff');
+          g.addColorStop(1, '#7b2cff');
+          ctx.fillStyle = g;
+          ctx.beginPath();
+          ctx.arc(x + size / 2, y + size / 2, size / 2 - 3, 0, Math.PI * 2);
+          ctx.fill();
+        } else if (cellv && cellv.blocker && cellv.blocker !== 'none') {
+          ctx.fillStyle = BLOCKER_CSS[cellv.blocker] || '#555';
+          ctx.globalAlpha = 0.55;
+          ctx.fillRect(x + 1, y + 1, size - 3, size - 3);
+          ctx.globalAlpha = 1;
+        }
+      }
+    }
+
+    if (move) {
+      ctx.strokeStyle = '#ffe95c';
+      ctx.lineWidth = 2;
+      [move.a, move.b].forEach(function (p) {
+        ctx.strokeRect(ox + p.c * size + 1, oy + p.r * size + 1, size - 3, size - 3);
+      });
+      ctx.beginPath();
+      ctx.moveTo(ox + (move.a.c + 0.5) * size, oy + (move.a.r + 0.5) * size);
+      ctx.lineTo(ox + (move.b.c + 0.5) * size, oy + (move.b.r + 0.5) * size);
+      ctx.strokeStyle = 'rgba(255,233,92,.85)';
+      ctx.stroke();
+    }
+  }
+
+  // ---- calibration overlay -------------------------------------------
+
+  function removeOverlay() {
+    var el = STATE.overlayEl;
+    if (el && el.parentNode) el.parentNode.removeChild(el);
+    STATE.overlayEl = null;
+    STATE.overlayDoc = null;
+  }
+
+  // One canvas fixed on top of the real game canvas. It shows the detected
+  // box, the grid, the colour read for each cell and the top move, so you can
+  // check the read against the real candies. It takes no mouse input.
+  function drawCalibration() {
+    // A failed Learn still keeps its read, so you can see what went wrong.
+    var view = STATE.learned || STATE.lastRead;
+    if (!STATE.calibration || !view) { removeOverlay(); return; }
+
+    var board = view.board;
+    var layer = board.primary;
+    if (STATE.overlayEl && STATE.overlayDoc !== layer.doc) removeOverlay();
+
+    var el = STATE.overlayEl;
+    if (!el) {
+      var stale = layer.doc.getElementById(OVERLAY_ID);
+      if (stale) stale.remove();
+      el = layer.doc.createElement('canvas');
+      el.id = OVERLAY_ID;
+      (layer.doc.body || layer.doc.documentElement).appendChild(el);
+      STATE.overlayEl = el;
+      STATE.overlayDoc = layer.doc;
+    }
+
+    var w = Math.max(1, Math.round(layer.own.width));
+    var h = Math.max(1, Math.round(layer.own.height));
+    var dpr = Math.min(2, (layer.win && layer.win.devicePixelRatio) || 1);
+    if (el.width !== Math.round(w * dpr) || el.height !== Math.round(h * dpr)) {
+      el.width = Math.round(w * dpr);
+      el.height = Math.round(h * dpr);
+    }
+    var s = el.style;
+    s.position = 'fixed';
+    s.left = layer.own.left + 'px';
+    s.top = layer.own.top + 'px';
+    s.width = w + 'px';
+    s.height = h + 'px';
+    s.zIndex = '2147483646';
+    s.pointerEvents = 'none';
+    s.display = 'block';
+
+    var ctx = el.getContext('2d');
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, w, h);
+
+    // The composite and this canvas both use CSS pixels, so only the frame
+    // offset separates them.
+    var ox = board.comp.left - layer.abs.left;
+    var oy = board.comp.top - layer.abs.top;
+    var bx = ox + board.box.left, by = oy + board.box.top;
+    var bw = board.box.width, bh = board.box.height;
+    var cw = bw / board.cols, ch = bh / board.rows;
+    var r, c;
+
+    for (r = 0; r < board.rows; r++) {
+      for (c = 0; c < board.cols; c++) {
+        var cellv = view.grid[r][c];
+        var x = bx + c * cw, y = by + r * ch;
+        if (cellv && cellv.color) {
+          ctx.globalAlpha = cellv.unknown ? 0.1 : 0.22;
+          ctx.fillStyle = COLOR_CSS[cellv.color] || '#888';
+          ctx.fillRect(x, y, cw, ch);
+        } else if (cellv && cellv.special === 'bomb') {
+          ctx.globalAlpha = 0.35;
+          ctx.fillStyle = '#7b2cff';
+          ctx.fillRect(x, y, cw, ch);
+        } else if (cellv && cellv.blocker && cellv.blocker !== 'none') {
+          ctx.globalAlpha = 0.35;
+          ctx.fillStyle = BLOCKER_CSS[cellv.blocker] || '#666';
+          ctx.fillRect(x, y, cw, ch);
+        }
+      }
+    }
+    ctx.globalAlpha = 1;
+
+    ctx.strokeStyle = 'rgba(40,215,255,.55)';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    for (r = 0; r <= board.rows; r++) {
+      ctx.moveTo(bx, by + r * ch);
+      ctx.lineTo(bx + bw, by + r * ch);
+    }
+    for (c = 0; c <= board.cols; c++) {
+      ctx.moveTo(bx + c * cw, by);
+      ctx.lineTo(bx + c * cw, by + bh);
+    }
+    ctx.stroke();
+
+    if (cw >= 26 && ch >= 22) {
+      ctx.font = '10px system-ui,sans-serif';
+      ctx.fillStyle = 'rgba(255,255,255,.6)';
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'top';
+      for (r = 0; r < board.rows; r++) {
+        for (c = 0; c < board.cols; c++) {
+          ctx.fillText(r + ',' + c, bx + c * cw + 3, by + r * ch + 2);
+        }
+      }
+    }
+
+    ctx.strokeStyle = '#39ff88';
+    ctx.lineWidth = 2;
+    ctx.strokeRect(bx + 1, by + 1, bw - 2, bh - 2);
+
+    var move = view.moves && view.moves[0];
+    if (move) {
+      var ax = bx + (move.a.c + 0.5) * cw, ay = by + (move.a.r + 0.5) * ch;
+      var ex = bx + (move.b.c + 0.5) * cw, ey = by + (move.b.r + 0.5) * ch;
+      [move.a, move.b].forEach(function (p) {
+        ctx.fillStyle = 'rgba(255,233,92,.18)';
+        ctx.fillRect(bx + p.c * cw, by + p.r * ch, cw, ch);
+        ctx.strokeStyle = '#ffe95c';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(bx + p.c * cw + 1, by + p.r * ch + 1, cw - 2, ch - 2);
+      });
+      ctx.strokeStyle = '#ffe95c';
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(ex, ey);
+      ctx.stroke();
+      var ang = Math.atan2(ey - ay, ex - ax);
+      ctx.beginPath();
+      ctx.moveTo(ex, ey);
+      ctx.lineTo(ex - 11 * Math.cos(ang - 0.45), ey - 11 * Math.sin(ang - 0.45));
+      ctx.lineTo(ex - 11 * Math.cos(ang + 0.45), ey - 11 * Math.sin(ang + 0.45));
+      ctx.closePath();
+      ctx.fillStyle = '#ffe95c';
+      ctx.fill();
+    }
+
+    var unread = 0;
+    view.grid.forEach(function (row) {
+      row.forEach(function (c) { if (!c || !c.color) unread++; });
+    });
+    var text = 'ccrush read ' + board.rows + 'x' + board.cols + ' - cell ' + Math.round(cw) + 'x' + Math.round(ch)
+      + ' - ' + Math.round((100 * (board.rows * board.cols - unread)) / (board.rows * board.cols)) + '% colour'
+      + (move ? ' - top score ' + move.score : '');
+    ctx.font = '11px system-ui,sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'top';
+    ctx.fillStyle = 'rgba(8,12,20,.85)';
+    ctx.fillRect(2, 2, ctx.measureText(text).width + 10, 17);
+    ctx.fillStyle = '#28d7ff';
+    ctx.fillText(text, 7, 6);
+  }
+
+  function setCalibration(on) {
+    STATE.calibration = !!on;
+    note('calibration ' + (STATE.calibration ? 'on' : 'off'));
+    render();
+  }
+
+  function render() {
+    var doc = panelDoc();
+    var panel = doc.getElementById('ccrush-panel');
+    if (!panel) return;
+
+    var status = panel.querySelector('[data-role=status]');
+    var moveEl = panel.querySelector('[data-role=move]');
+    var execBtn = panel.querySelector('[data-role=exec]');
+
+    var text = STATE.status;
+    if (STATE.running) text = 'running - ' + STATE.moves + ' moves';
+    else if (STATE.lastError) text = 'error: ' + STATE.lastError;
+    else if (STATE.lastStop) text = 'stopped: ' + STATE.lastStop;
+    if (status) status.textContent = text;
+
+    if (execBtn) {
+      execBtn.textContent = STATE.running ? '⏹ Stop' : '▶️ 2. Execute';
+      execBtn.setAttribute('data-act', STATE.running ? 'stop' : 'exec');
+    }
+
+    var calBtn = panel.querySelector('[data-act=cal]');
+    if (calBtn) calBtn.classList.toggle('on', STATE.calibration);
+
+    if (moveEl) {
+      var learned = STATE.learned;
+      var move = learned && learned.moves && learned.moves[0];
+      if (!learned) moveEl.textContent = 'no board learned';
+      else if (!move) moveEl.textContent = learned.grid.length + 'x' + learned.grid[0].length + ' - no valid move';
+      else moveEl.textContent = '(' + move.a.r + ',' + move.a.c + ') <-> (' + move.b.r + ',' + move.b.c + ')\n'
+        + 'score ' + move.score + ' - ' + move.kind;
+    }
+
+    drawMini();
+    drawCalibration();
+  }
+
+  // Auto reset when the page or the canvas changes (new level, restart).
+  function tick() {
+    STATE.tickCount++;
+    if (location.href !== STATE.url) {
+      STATE.url = location.href;
+      STATE.learned = null;
+      STATE.lastRead = null;
+      STATE.lastStop = '';
+      STATE.status = 'page changed - learn again';
+      render();
+    }
+    if (STATE.tickCount % 3 === 0 && !STATE.running) {
+      var list = discover();
+      var el = list.length ? list[0].el : null;
+      if (STATE.canvasEl && el && el !== STATE.canvasEl) {
+        STATE.learned = null;
+        STATE.lastRead = null;
+        STATE.canvasEl = el;
+        STATE.status = 'new board - learn again';
+        render();
+      }
+      if (!panelDoc().getElementById('ccrush-panel')) {
+        STATE.panel = null;
+        buildPanel();
+      }
+    }
+    if (STATE.panel && !STATE.panel.isConnected) {
+      STATE.learned = null;
+      STATE.panel = null;
+      buildPanel();
+    }
+    if (STATE.calibration) drawCalibration(); // follows the canvas on scroll
+  }
+
+  function frameRole() {
+    if (window.top === window) return 'top';
+    try {
+      void window.top.document;
+      return 'child';
+    } catch (e) {
+      return 'isolated';
+    }
+  }
+
+  // The panel is shown at once, even before a canvas is found, so a silent
+  // failure is impossible. Its status line says what the bot is waiting for.
+  function boot() {
+    if (STATE.booted) return;
+    if (frameRole() === 'child') return; // a same-origin top frame owns the panel
+    STATE.booted = true;
+    STATE.hostDoc = document;
+
+    var buildTries = 0;
+    (function build() {
+      STATE.status = 'looking for the game canvas';
+      if (!buildPanel()) {
+        if (++buildTries > 600) return note('ccrush: the page body is not ready, no panel');
+        return setTimeout(build, 250);
+      }
+      note('panel is up. Looking for the game canvas...');
+      watch();
+    })();
+  }
+
+  function watch() {
+    var tries = 0;
+    (function look() {
+      var list = [];
+      try { list = discover(); } catch (e) { list = []; }
+
+      if (list.length) {
+        STATE.canvasEl = list[0].el;
+        if (!STATE.timer) STATE.timer = setInterval(tick, 800);
+        if (STATE.status.indexOf('looking') === 0) { STATE.status = 'ready - press Learn'; render(); }
+        note('panel ready. Learn first, then Execute. The target button shows the read on the game canvas. Hotkeys: Alt+L, Alt+S, Escape.');
+        return;
+      }
+
+      if (STATE.crossOrigin) {
+        STATE.status = 'the game is in a cross-origin frame (' + STATE.crossOrigin + ') - open the game in its own tab';
+        render();
+        note('ccrush: the game is in a cross-origin frame (' + STATE.crossOrigin + '). Open the game in its own tab so the panel can read the canvas.');
+        return;
+      }
+
+      if (++tries > 300) {
+        STATE.status = 'no game canvas found - start a level, then reload';
+        render();
+        return note('ccrush: no game canvas found. Start a level and reload.');
+      }
+      setTimeout(look, 1000);
+    })();
+  }
+
+  var api = {
+    version: CORE.version,
+    learn: learn,
+    execute: run,
+    stop: stop,
+    oneMove: oneMove,
+    readBoard: readBoard,
+    getState: function () { return STATE; },
+    getMoves: function () { return (STATE.learned && STATE.learned.moves) || []; },
+    setSpeed: function (name) { if (CONFIG.speeds[name]) CONFIG.speed = name; return CONFIG.speed; },
+    calibrate: function (on) { setCalibration(on == null ? !STATE.calibration : on); return STATE.calibration; },
+    setGrid: function (rows, cols) {
+      CONFIG.manual = CONFIG.manual || {};
+      CONFIG.manual.rows = rows;
+      CONFIG.manual.cols = cols;
+      STATE.learned = null;
+      return CONFIG.manual;
+    },
+    setBox: function (x, y, w, h) {
+      CONFIG.manual = CONFIG.manual || {};
+      CONFIG.manual.box = x == null ? null : { left: x, top: y, width: w, height: h, auto: false };
+      STATE.learned = null;
+      return CONFIG.manual;
+    },
+    core: CORE
+  };
+  window[API_KEY] = api;
+  window.CCRush = api;
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot, { once: true });
+    setTimeout(function () { if (!STATE.panel) boot(); }, 3000);
+  } else {
+    boot();
+  }
+})();

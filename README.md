@@ -1,22 +1,236 @@
-A python bot that plays Candy Crush.
+# ccrush bot
 
-Due to lack of time when I coded this I warn you that it's full of hardcoded stuff :).
+A Tampermonkey userscript that plays Candy Crush Saga on Facebook.
+It learns the board first, shows the best move, and only then executes.
 
-This is how it works: 
+The bot never swaps blindly. It reads the grid, scores every legal move, and
+stops when the board is not clear or not safe.
 
-1. Take a screenshot of the desktop
-2. Extract the game board from it
-3. From that game board extract each cell
-4. Using a classification algorithm determine what candy is in each cell
-5. Compute the best move using a greedy-like algorithm
-6. Send Inputs to the browser window
-7. Wait for the board to stabilize and all the movement to stop
-8. Goto 1 :)
+---
 
-The main problem now is the fact that I hardcoded the position of the board in the screenshot. You need to ajust the offsets of it in order to match the ones for your browser and screen size.
+## 1. What it does
 
-It works with python 2.7 and needs the libraries: scikit-learn, PIL, win32api.
+**Phase 1 - Learn** (`🔍 1. Learn`)
 
-You can watch it in action here: https://www.youtube.com/watch?v=18vqQOPlvO4
+- Finds the game `<canvas>` on the page, also inside same-origin iframes.
+- Composites the canvas layers in paint order and reads the pixels.
+- Finds the playfield and the grid size (rows, columns, cell size).
+- Reads each cell with cell-relative sampling, so shadows, highlights and
+  level tints do not break the colour names.
+- Names standard candies, striped candies, wrapped candies, colour bombs and
+  the common blockers (jelly, icing, chocolate, licorice).
+- Builds the 2D grid, finds every legal swap, simulates the result, and ranks
+  the moves:
+  1. special combos (colour bomb + special, bomb + bomb)
+  2. creating a colour bomb, then a wrapped, then a striped candy
+  3. clearing blockers, and bigger clears
+- Draws a small board preview in the panel and highlights the top swap with
+  its score and match type. Nothing is clicked yet.
 
-There is a more in-depth explanation about how it works here: https://alexene.dev/2015/05/28/candy-crush-bot.html
+**Phase 2 - Execute** (`▶️ 2. Execute` / `💡 1 Move`)
+
+- Runs Learn first if the current board was not learned.
+- Sends a real pointer drag (`pointerdown` -> `pointermove` -> `pointerup`,
+  plus mouse and click fallback) on the top element at the two cell centres.
+- Waits until the canvas pixels stop changing, so cascades finish.
+- Learns again, then plays the next move.
+- Stops immediately when a guard trips.
+
+**Guards**
+
+| Guard | Result |
+| --- | --- |
+| No learned board | Learn runs first |
+| No legal move | Stops with `no valid move` |
+| Board did not change after a swap | One retry, then stops |
+| Board does not settle in time | Stops |
+| Board cannot be read (popup, level end, tainted canvas) | Stops after N misses |
+| `Escape` or `⏹ Stop` | Stops at once |
+| Move limit (300) | Stops |
+| Page or canvas changed (new level, restart) | Learned state resets |
+
+---
+
+## 2. Install
+
+1. Install [Tampermonkey](https://www.tampermonkey.net/) in Chrome, Edge, Firefox
+   or Safari.
+2. Open the raw build:
+   `https://raw.githubusercontent.com/elomelo69/CCrush-Bot/main/dist/ccrush-bot.user.js`
+   Tampermonkey shows an install page. Click **Install**.
+   You can also open `dist/ccrush-bot.user.js` from a clone or a release asset.
+3. Open `https://www.facebook.com/` and start a Candy Crush Saga level.
+4. Reload the page once after install. The `ccrush bot` panel appears at the
+   bottom right of the window.
+
+`dist/ccrush-bot.meta.js` holds only the metadata block. Tampermonkey uses it
+for automatic updates, so leave `@updateURL` and `@downloadURL` pointing at the
+raw `dist/` files on the `main` branch.
+
+The header matches `*.facebook.com`, `*.king.com`, `*.candycrush.com`,
+`*.candycrushsaga.com` and `*.candycrushsodasaga.com`. The script runs in
+frames (there is no `@noframes` tag), so it also starts inside the game frame
+when that frame is on one of these hosts.
+
+---
+
+## 3. Workflow
+
+1. Open a level and wait until the board is visible and animations stopped.
+2. Click `🔍 1. Learn`.
+   The status line shows `learned 9x9 - 14 moves` and the preview shows the
+   top swap. Check that the preview looks like the real board.
+3. Click `🎯` to show the read on the real game canvas: the detected box in
+   green, the grid lines, each cell index and the top move in yellow. Use it
+   to check the read. Click `🎯` again to hide it.
+4. Click `💡 1 Move` to play only that move, or `▶️ 2. Execute` to keep playing.
+5. Click `⏹ Stop` or press `Escape` to abort at any time.
+6. If the preview looks wrong, press `1. Learn` again on a still board.
+   If it is still wrong, see Troubleshooting.
+
+![Calibration overlay on a test board](docs/calibration-overlay.png)
+
+The image above is a test board, not Facebook. The green box is the detected
+playfield, the cyan lines are the grid, and the yellow pair is the top move.
+
+### Hotkeys
+
+| Key | Action |
+| --- | --- |
+| `Alt + L` | Learn |
+| `Alt + S` | Execute / Stop |
+| `Escape` | Abort at once |
+
+### Speed
+
+`Fast`, `Normal`, `Safe` change the drag step count, the settle poll rate and
+the maximum wait for cascades. Use `Safe` on a slow connection or a slow
+machine. Use `Fast` only when the board settles quickly.
+
+### Console API
+
+The panel is optional. The same functions are on `window.CCRush`:
+
+```js
+CCRush.learn();          // read and score the board
+CCRush.oneMove();        // play the top move once
+CCRush.execute();        // play until Stop, Escape or a guard trips
+CCRush.stop();
+CCRush.getMoves();       // ranked moves for the learned board
+CCRush.setSpeed('safe');
+CCRush.calibrate(true);  // draw the read on the game canvas
+CCRush.calibrate(false);
+CCRush.setGrid(9, 9);    // manual grid size if detection is wrong
+CCRush.setBox(0, 0, 600, 600); // manual playfield box in canvas pixels
+CCRush.readBoard();      // raw read: grid + board meta
+```
+
+---
+
+## 4. Troubleshooting Facebook and iframe quirks
+
+**No panel**
+
+- Reload the page after installing.
+- Check that Tampermonkey is enabled for `facebook.com` and for the game host.
+- If the game runs in a cross-origin iframe, the top page cannot read the
+  canvas. Open the game frame in its own tab. The script then starts inside
+  that tab and the panel works there.
+- The console message `[ccrush] the game is in a cross-origin frame` means the
+  browser blocked the read. This is expected and cannot be bypassed.
+
+**Panel shows `no valid move`**
+
+- The board is mid-animation. Wait, then press `1. Learn` again.
+- A popup or a "level complete" screen is open. Close it and learn again.
+
+**Preview does not match the board**
+
+- Click `🎯` and compare the green box and the grid lines with the real
+  candies. The coloured tint shows the colour the bot read for each cell.
+- Wrong grid size. Run `CCRush.setGrid(rows, cols)` in the console, then learn.
+- Wrong playfield box. Run `CCRush.setBox(x, y, w, h)` in canvas pixels.
+- Colours are shifted by a level tint. Learn again on a full, still board.
+- Very low zoom or a scaled canvas can blur cells. Use 100% browser zoom.
+
+**`cannot read canvas pixels (tainted ...)`**
+
+- The canvas holds an image from another origin. The browser blocks pixel
+  reads. Nothing can be done from a userscript; open the game directly on a
+  supported host.
+
+**Moves fire but the board does not change**
+
+- The game may ignore synthetic pointer events. Try `Safe` speed first.
+- If it still fails, the game build changed its input handling. The dispatch
+  fallback covers `pointer*`, `mouse*` and `click`; report the issue.
+
+**The bot plays one move and stops**
+
+- That is a guard, not a crash. The status line gives the reason. Read it,
+  fix the board state, then Execute again.
+
+---
+
+## 5. Repository layout
+
+```
+src/ccrush-bot.user.js     the whole userscript (single file, no runtime deps)
+build/build.mjs            validate, version check, write dist/
+dist/ccrush-bot.user.js    install this
+dist/ccrush-bot.meta.js    metadata only, for auto-update
+tests/board-scorer.test.mjs unit tests for the board logic
+tests/browser-smoke.py     browser smoke test (needs Playwright)
+js/, userscript/, *.py     older bot work kept for reference
+```
+
+`src/ccrush-bot.user.js` has two blocks:
+
+- **pure core** - grid, matching, scoring, validation. No DOM, no timers.
+  It exports itself when `module.exports` exists, so the test loads the real
+  file.
+- **browser part** - canvas discovery, compositing, panel, input, guards.
+
+---
+
+## 6. Build and test
+
+```bash
+npm run build          # validate + write dist/
+npm run build:bump     # bump patch version, then build
+npm test               # unit tests (no dependencies needed)
+npm run check          # build, new tests and the older bot checks
+
+# optional browser smoke test: draws a 9x9 board, injects dist/, checks
+# the panel, the read grid, the preview and the swap guard
+python3 tests/browser-smoke.py
+```
+
+The smoke test needs Playwright with Chromium. It does not use Facebook or the
+network. It checks 19 points: panel build, Learn on a 9x9 board, all 81 cells read
+correctly, the preview text, the calibration overlay, pointer events sent, and
+the stop guard on a board that does not change.
+
+The build fails on:
+
+- a missing or wrong header field (`@run-at` must be `document-start`,
+  `@grant` must be `none`)
+- a version that does not match `package.json`
+- `@require`, `@resource`, `@noframes`, inline `<script>`
+- a syntax error (checked with `node:vm`, the code is not run)
+
+The build writes the version, build time and a short `sha256` into the built
+file, so you can see which build is installed.
+
+---
+
+## 7. Limits
+
+- The classifier is a set of measured heuristics, not a trained model. It can
+  misread a cell on an unusual level or a heavy animation. The Learn preview
+  exists so you can see the read before you trust it.
+- Pixel reads need a same-origin canvas. Cross-origin frames are reported, not
+  bypassed.
+- No network calls, no analytics, no remote code. Zero runtime dependencies.
+- Use it only where the site rules allow automation. You use it at your own
+  risk.

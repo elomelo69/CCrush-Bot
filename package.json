@@ -1,0 +1,21 @@
+{
+  "name": "ccrush-bot",
+  "version": "1.1.2",
+  "description": "Learn-first Candy Crush Saga bot for Facebook, built as a Tampermonkey userscript",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "build": "node build/build.mjs",
+    "build:bump": "node build/build.mjs --bump patch",
+    "test": "node tests/board-scorer.test.mjs",
+    "test:legacy": "node js/testSolver.mjs",
+    "bot": "node js/desktopBot.js",
+    "userscript": "node js/buildUserscript.mjs",
+    "check": "node build/build.mjs && node tests/board-scorer.test.mjs && node --check userscript/candy-crush-solver.user.js && node js/testCalibration.mjs && node js/testSolver.mjs"
+  },
+  "dependencies": {
+    "pngjs": "^7.0.0",
+    "robotjs": "^0.6.0",
+    "screenshot-desktop": "^1.15.0"
+  }
+}
