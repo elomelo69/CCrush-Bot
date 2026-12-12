@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ccrush bot
 // @namespace    https://github.com/elomelo69/CCrush-Bot
-// @version      1.1.2
+// @version      1.2.0
 // @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
 // @author       elomelo69
 // @homepageURL  https://github.com/elomelo69/CCrush-Bot
@@ -51,9 +51,19 @@
     bomb: 420,        // creates a colour bomb
     specialClear: 80, // clears an existing special candy
     bombCandy: 900,   // colour bomb + normal candy
-    bombSpecial: 1400,// colour bomb + striped or wrapped
-    bombBomb: 6000    // colour bomb + colour bomb
+    bombSpecial: 2600,// colour bomb + striped or wrapped
+    bombBomb: 6000,    // colour bomb + colour bomb
+    stripedStriped: 1200, // striped + striped, a cross clear
+    stripedWrapped: 1900, // striped + wrapped, three rows and three columns
+    wrappedWrapped: 2300  // wrapped + wrapped, a wide double blast
   };
+
+  // A special candy that takes part in a clear lights up and clears more.
+  function activationValue(special) {
+    if (special === 'hstripe' || special === 'vstripe') return 220;
+    if (special === 'wrapped') return 320;
+    return 0;
+  }
 
   function normHue(h) {
     var x = h % 360;
@@ -271,6 +281,23 @@
         kind: 'color bomb + candy', creates: ['bomb'] });
     }
 
+    // Two special candies combine with no match needed.
+    if (A.special !== 'none' && B.special !== 'none') {
+      var pair = [A.special, B.special].sort().join('+');
+      var combo = null;
+      if (pair === 'hstripe+hstripe' || pair === 'hstripe+vstripe' || pair === 'vstripe+vstripe') {
+        combo = { score: SCORE.stripedStriped, clears: 27, kind: 'striped + striped' };
+      } else if (pair === 'hstripe+wrapped' || pair === 'vstripe+wrapped') {
+        combo = { score: SCORE.stripedWrapped, clears: 40, kind: 'striped + wrapped' };
+      } else if (pair === 'wrapped+wrapped') {
+        combo = { score: SCORE.wrappedWrapped, clears: 49, kind: 'wrapped + wrapped' };
+      }
+      if (combo) {
+        return merge(base, { valid: true, score: combo.score, clears: combo.clears, blockers: 0,
+          kind: combo.kind, creates: [] });
+      }
+    }
+
     // Only matches that touch a swapped cell count as a move.
     var groups = findMatches(work).filter(function (g) {
       return g.cells.some(function (rc) {
@@ -284,16 +311,19 @@
       g.cells.forEach(function (rc) { cleared.add(rc[0] + ',' + rc[1]); });
     });
 
-    var blockers = 0, specials = 0;
+    var blockers = 0, specials = 0, activation = 0;
     cleared.forEach(function (k) {
       var p = k.split(',').map(Number);
       var c = work[p[0]][p[1]];
       if (c.blocker && c.blocker !== 'none') blockers++;
-      if (c.special && c.special !== 'none') specials++;
+      if (c.special && c.special !== 'none') {
+        specials++;
+        activation += activationValue(c.special);
+      }
     });
 
     var score = SCORE.match + SCORE.perCell * cleared.size + SCORE.blocker * blockers
-      + SCORE.specialClear * specials + SCORE.groupExtra * (groups.length - 1);
+      + SCORE.specialClear * specials + activation + SCORE.groupExtra * (groups.length - 1);
 
     var creates = groups.map(function (g) {
       if (g.creates === 'striped') score += SCORE.striped;
@@ -501,6 +531,7 @@
     lastStop: '',
     lastError: '',
     status: 'ready',
+    keysBound: false,
     calibration: false,
     overlayEl: null,
     overlayDoc: null,
@@ -1031,10 +1062,18 @@
     } catch (e) {
       if (String(e.message) === 'stopped') throw e;
       // One retry: a miss can come from a popup or a dropped pointer event.
-      await sleep(400);
-      await dragSwap(learned.board, move.a, move.b);
-      await sleep(cfg.moveDelayMs + 120);
-      settled = await waitSettle(learned.board, cfg);
+      // But never re-swap if the first swap did change the board: the retry
+      // would swap the two candies back.
+      var after;
+      try { after = readBoard(); } catch (e2) { after = null; }
+      if (after && after.board.signature !== before) {
+        settled = after;
+      } else {
+        await sleep(400);
+        await dragSwap(learned.board, move.a, move.b);
+        await sleep(cfg.moveDelayMs + 120);
+        settled = await waitSettle(learned.board, cfg);
+      }
     }
 
     if (settled.board.signature === before) {
@@ -1073,9 +1112,19 @@
       await executeMove(move, learned);
       STATE.status = 'one move done';
     } catch (e) {
-      STATE.lastError = String((e && e.message) || e);
-      STATE.status = 'one move failed: ' + STATE.lastError;
-      note(STATE.status);
+      var msg = String((e && e.message) || e);
+      // A failed move leaves the learned board stale. Drop it, so Execute
+      // and the next Learn start from a fresh read.
+      STATE.learned = null;
+      STATE.lastRead = null;
+      if (msg === 'stopped') {
+        STATE.status = 'stopped';
+        note('one move stopped');
+      } else {
+        STATE.lastError = msg;
+        STATE.status = 'one move failed: ' + msg;
+        note(STATE.status);
+      }
     } finally {
       STATE.busy = false;
       render();
@@ -1120,6 +1169,10 @@
         } catch (e) {
           if (!STATE.running) return;
           misses++;
+          // Drop the stale board: the next loop must learn again, not
+          // repeat the same failed swap on an old grid.
+          STATE.learned = null;
+          STATE.lastRead = null;
           STATE.lastError = String((e && e.message) || e);
           if (misses >= cfg.maxMisses) { stop(STATE.lastError); return; }
           await sleep(500);
@@ -1231,6 +1284,16 @@
       note('speed: ' + CONFIG.speed);
     });
 
+    bindKeys(doc);
+    render();
+    return true;
+  }
+
+  // Bound once. A rebuilt panel must not add a second handler, or Alt+S
+  // would start and stop in the same key press.
+  function bindKeys(doc) {
+    if (STATE.keysBound) return;
+    STATE.keysBound = true;
     doc.addEventListener('keydown', function (ev) {
       if (ev.altKey && !ev.ctrlKey && !ev.metaKey && (ev.key === 'l' || ev.key === 'L')) {
         ev.preventDefault();
@@ -1244,9 +1307,6 @@
         stop('Escape');
       }
     }, true);
-
-    render();
-    return true;
   }
 
   function drawMini() {
@@ -1576,7 +1636,23 @@
   // failure is impossible. Its status line says what the bot is waiting for.
   function boot() {
     if (STATE.booted) return;
-    if (frameRole() === 'child') return; // a same-origin top frame owns the panel
+    var role = frameRole();
+    if (role === 'child') {
+      // The top frame usually owns the panel. If it has none after a few
+      // seconds, it cannot read this frame, so build one here instead.
+      setTimeout(function () {
+        var topPanel = null;
+        try { topPanel = window.top.document.getElementById('ccrush-panel'); } catch (e) { topPanel = null; }
+        if (topPanel || STATE.booted) return;
+        startPanel();
+      }, 5000);
+      return;
+    }
+    startPanel();
+  }
+
+  function startPanel() {
+    if (STATE.booted) return;
     STATE.booted = true;
     STATE.hostDoc = document;
 

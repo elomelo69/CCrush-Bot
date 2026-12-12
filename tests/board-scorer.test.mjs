@@ -238,6 +238,63 @@ test('colour bomb + striped candy is a high value combo', () => {
   assert.ok(combo.score > (plain ? plain.score : 0), 'combo must beat a plain match');
 });
 
+test('two special candies combine with no match', () => {
+  const grid = g([
+    'V:red H:blue green yellow orange',
+    'green blue yellow orange red',
+    'blue yellow orange red green',
+    'yellow orange red green blue',
+    'orange red green blue yellow'
+  ]);
+  const combo = CORE.evaluateMove(grid, { r: 0, c: 0 }, { r: 0, c: 1 });
+  assert.equal(combo.valid, true, 'a special + special swap is always legal');
+  assert.equal(combo.kind, 'striped + striped');
+  assert.equal(combo.score, CORE.SCORE.stripedStriped);
+});
+
+test('striped + wrapped and wrapped + wrapped are found', () => {
+  const base = [
+    'X X green yellow orange',
+    'green blue yellow orange red',
+    'blue yellow orange red green',
+    'yellow orange red green blue',
+    'orange red green blue yellow'
+  ];
+  const sw = g(base.map((row) => row.replace('X X', 'H:red W:blue')));
+  const ww = g(base.map((row) => row.replace('X X', 'W:red W:blue')));
+  const a = CORE.evaluateMove(sw, { r: 0, c: 0 }, { r: 0, c: 1 });
+  const b = CORE.evaluateMove(ww, { r: 0, c: 0 }, { r: 0, c: 1 });
+  assert.equal(a.kind, 'striped + wrapped');
+  assert.equal(a.score, CORE.SCORE.stripedWrapped);
+  assert.equal(b.kind, 'wrapped + wrapped');
+  assert.equal(b.score, CORE.SCORE.wrappedWrapped);
+});
+
+test('combo scores keep a sane order', () => {
+  const S = CORE.SCORE;
+  assert.ok(S.bombBomb > S.bombSpecial);
+  assert.ok(S.bombSpecial > S.wrappedWrapped);
+  assert.ok(S.wrappedWrapped > S.stripedWrapped);
+  assert.ok(S.stripedWrapped > S.stripedStriped);
+  assert.ok(S.stripedStriped > S.bombCandy);
+});
+
+test('a special candy in the clear adds its activation value', () => {
+  const plain = g([
+    'red orange red blue yellow',
+    'green red blue yellow orange',
+    'blue yellow orange green red',
+    'yellow blue green red orange',
+    'orange green yellow orange blue'
+  ]);
+  const striped = CORE.cloneGrid(plain);
+  striped[0][2] = CORE.cell('red', { special: 'vstripe' }); // inside the 3-match
+  const a = CORE.evaluateMove(plain, { r: 0, c: 1 }, { r: 1, c: 1 });
+  const b = CORE.evaluateMove(striped, { r: 0, c: 1 }, { r: 1, c: 1 });
+  assert.ok(a.valid && b.valid);
+  assert.ok(b.score >= a.score + 220, 'a lit striped candy must score more: ' + a.score + ' -> ' + b.score);
+});
+
 test('colour bomb + candy clears the whole colour', () => {
   const grid = g([
     'B green blue yellow red',

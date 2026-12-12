@@ -21,7 +21,8 @@ stops when the board is not clear or not safe.
   the common blockers (jelly, icing, chocolate, licorice).
 - Builds the 2D grid, finds every legal swap, simulates the result, and ranks
   the moves:
-  1. special combos (colour bomb + special, bomb + bomb)
+  1. special combos (bomb + bomb, bomb + special, wrapped + wrapped,
+     striped + wrapped, striped + striped)
   2. creating a colour bomb, then a wrapped, then a striped candy
   3. clearing blockers, and bigger clears
 - Draws a small board preview in the panel and highlights the top swap with
@@ -43,6 +44,7 @@ stops when the board is not clear or not safe.
 | No learned board | Learn runs first |
 | No legal move | Stops with `no valid move` |
 | Board did not change after a swap | One retry, then stops |
+| Swap did not register | Retry only if the pixels did **not** change |
 | Board does not settle in time | Stops |
 | Board cannot be read (popup, level end, tainted canvas) | Stops after N misses |
 | `Escape` or `⏹ Stop` | Stops at once |

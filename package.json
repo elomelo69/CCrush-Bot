@@ -1,6 +1,6 @@
 {
   "name": "ccrush-bot",
-  "version": "1.1.2",
+  "version": "1.2.0",
   "description": "Learn-first Candy Crush Saga bot for Facebook, built as a Tampermonkey userscript",
   "type": "module",
   "private": true,
