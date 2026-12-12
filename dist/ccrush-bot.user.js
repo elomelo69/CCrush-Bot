@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ccrush bot
 // @namespace    https://github.com/elomelo69/CCrush-Bot
-// @version      1.4.0
+// @version      1.5.0
 // @description  Learn-first Candy Crush Saga bot for Facebook. Learn the board, preview the best move, then execute safely.
 // @author       elomelo69
 // @homepageURL  https://github.com/elomelo69/CCrush-Bot
@@ -17,7 +17,7 @@
 // @run-at       document-start
 // @grant        none
 // ==/UserScript==
-// Build: 1.4.0 on 2026-12-12 04:49:46 UTC (sha256:872a49eecafb57d1)
+// Build: 1.5.0 on 2026-12-12 05:12:36 UTC (sha256:d2a87cf879389c12)
 
 
 'use strict';
@@ -60,7 +60,55 @@
     wrappedWrapped: 2300, // wrapped + wrapped, a wide double blast
     unlock: 200,      // a locked candy of the cleared colour
     drop: 380,        // an ingredient that reaches the bottom row
-    lowRow: 12        // pays for a clear in the lower half of the board
+    lowRow: 12,       // pays for a clear in the lower half of the board
+    fish: 300,        // creates a Swedish Fish (2x2 square)
+    fishHit: 160,     // each goal tile a fish swims to
+    bombFish: 2400,
+    stripedFish: 1500,
+    wrappedFish: 1700,
+    fishFish: 1400
+  };
+
+  // A 5x7 bitmap of each digit, used to read the moves counter and the goal
+  // numbers on the HUD. '1' is ink.
+  var FONT = {
+    '0': ['01110', '10001', '10001', '10001', '10001', '10001', '01110'],
+    '1': ['00100', '01100', '00100', '00100', '00100', '00100', '01110'],
+    '2': ['01110', '10001', '00001', '00010', '00100', '01000', '11111'],
+    '3': ['11111', '00010', '00100', '00010', '00001', '10001', '01110'],
+    '4': ['00010', '00110', '01010', '10010', '11111', '00010', '00010'],
+    '5': ['11111', '10000', '11110', '00001', '00001', '10001', '01110'],
+    '6': ['00110', '01000', '10000', '11110', '10001', '10001', '01110'],
+    '7': ['11111', '00001', '00010', '00100', '01000', '01000', '01000'],
+    '8': ['01110', '10001', '10001', '01110', '10001', '10001', '01110'],
+    '9': ['01110', '10001', '10001', '01111', '00001', '00010', '01100']
+  };
+
+  // Compare a sampled 5x7 mask with the font. `bits` is 7 strings of 5 '0'/'1'.
+  function matchDigit(bits) {
+    var best = null, bestD = Infinity;
+    Object.keys(FONT).forEach(function (digit) {
+      var d = 0;
+      for (var r = 0; r < 7; r++) {
+        for (var c = 0; c < 5; c++) {
+          if (bits[r][c] !== FONT[digit][r][c]) d++;
+        }
+      }
+      if (d < bestD) { bestD = d; best = digit; }
+    });
+    return bestD <= 9 ? { digit: best, distance: bestD } : null;
+  }
+
+  // Read a number from a block of square cells: `cols` glyphs, each a 7x5
+  // mask. Returns null when a glyph does not match any digit.
+  function readNumber(masks) {
+    var text = '';
+    for (var i = 0; i < masks.length; i++) {
+      var hit = matchDigit(masks[i]);
+      if (!hit) return null;
+      text += hit.digit;
+    }
+    return text === '' ? null : Number(text);
   };
 
   // What each blocker is worth when a move clears it. A spreading hazard goes
@@ -77,6 +125,7 @@
   function activationValue(special) {
     if (special === 'hstripe' || special === 'vstripe') return 220;
     if (special === 'wrapped') return 320;
+    if (special === 'fish') return SCORE.fishHit;
     return 0;
   }
 
@@ -193,6 +242,7 @@
         if (kind === 'W') return cell(color, { special: 'wrapped' });
         if (kind === 'J') return cell(color, { blocker: 'jelly' });
         if (kind === 'F') return cell(color, { lock: true });
+        if (kind === 'S') return cell(color, { special: 'fish' });
         return cell(color);
       });
     });
@@ -315,10 +365,34 @@
     };
   }
 
+  // A 2x2 block of one colour makes a Swedish Fish.
+  function findSquares(grid, taken) {
+    var rows = grid.length, cols = grid[0].length, out = [];
+    for (var r = 0; r + 1 < rows; r++) {
+      for (var c = 0; c + 1 < cols; c++) {
+        var a = grid[r][c], b = grid[r][c + 1], d = grid[r + 1][c], e = grid[r + 1][c + 1];
+        if (!matchable(a) || !matchable(b) || !matchable(d) || !matchable(e)) continue;
+        if (!(a.color === b.color && a.color === d.color && a.color === e.color)) continue;
+        var cells = [[r, c], [r, c + 1], [r + 1, c], [r + 1, c + 1]];
+        if (taken && cells.some(function (rc) { return taken.has(rc[0] + ',' + rc[1]); })) continue;
+        out.push({
+          color: a.color, cells: cells, size: 4, shape: 'square',
+          creates: 'fish', striped: null, at: { r: r, c: c }
+        });
+      }
+    }
+    return out;
+  }
+
   function findMatches(grid) {
-    return groupRuns(findRuns(grid)).map(function (runs) {
+    var groups = groupRuns(findRuns(grid)).map(function (runs) {
       return makeGroup(runs[0].color, runs);
     });
+    var taken = new Set();
+    groups.forEach(function (g) {
+      g.cells.forEach(function (rc) { taken.add(rc[0] + ',' + rc[1]); });
+    });
+    return groups.concat(findSquares(grid, taken));
   }
 
   function inBounds(grid, p) {
@@ -352,7 +426,8 @@
       var other = aBomb ? B : A;
       if (!other.color) return merge(base, { valid: false, score: 0, clears: 0, blockers: 0, kind: 'no match', creates: [] });
       if (other.special !== 'none') {
-        return merge(base, { valid: true, score: SCORE.bombSpecial, clears: 12, blockers: 0,
+        var bombScore = other.special === 'fish' ? SCORE.bombFish : SCORE.bombSpecial;
+        return merge(base, { valid: true, score: bombScore, clears: 12, blockers: 0,
           kind: 'color bomb + ' + other.special, creates: ['bomb'] });
       }
       var n = 0;
@@ -371,6 +446,12 @@
         combo = { score: SCORE.stripedWrapped, clears: 40, kind: 'striped + wrapped' };
       } else if (pair === 'wrapped+wrapped') {
         combo = { score: SCORE.wrappedWrapped, clears: 49, kind: 'wrapped + wrapped' };
+      } else if (pair === 'fish+fish') {
+        combo = { score: SCORE.fishFish, clears: 12, kind: 'fish + fish' };
+      } else if (pair === 'fish+hstripe' || pair === 'fish+vstripe') {
+        combo = { score: SCORE.stripedFish, clears: 18, kind: 'fish + striped' };
+      } else if (pair === 'fish+wrapped') {
+        combo = { score: SCORE.wrappedFish, clears: 22, kind: 'fish + wrapped' };
       }
       if (combo) {
         return merge(base, { valid: true, score: combo.score, clears: combo.clears, blockers: 0,
@@ -432,6 +513,7 @@
       if (g.creates === 'striped') score += SCORE.striped;
       else if (g.creates === 'wrapped') score += SCORE.wrapped;
       else if (g.creates === 'bomb') score += SCORE.bomb;
+      else if (g.creates === 'fish') score += SCORE.fish;
       return g.creates;
     });
 
@@ -482,6 +564,24 @@
 
   function hasAnyMove(grid) {
     return enumerateMoves(grid).length > 0;
+  }
+
+  // Rank moves for a level with a limited number of moves. When the goals
+  // outpace the moves, a swap that clears nothing and opens nothing is worth
+  // less, because every move costs one from the counter.
+  function rankMoves(grid, opts) {
+    var o = opts || {};
+    var moves = enumerateMoves(grid);
+    if (o.movesLeft == null) return moves;
+    var goals = boardGoals(grid);
+    if (!goals.total || goals.total / Math.max(1, o.movesLeft) <= 1.5) return moves;
+    var scored = moves.map(function (m) {
+      var useful = !!(m.hazard || m.unlocked || m.dropped || m.blockers
+        || (m.creates && m.creates.length));
+      return { move: m, weight: m.score + (useful ? 120 : -220) };
+    });
+    scored.sort(function (x, y) { return y.weight - x.weight || y.move.clears - x.move.clears; });
+    return scored.map(function (x) { return x.move; });
   }
 
   function boardSignature(grid) {
@@ -671,6 +771,31 @@
       }
     });
 
+    // Cascades: the refilled candies can fall into a new match. Clear up to
+    // six steps, the same limit the game uses before it gives the board back.
+    for (var step = 0; step < 6; step++) {
+      var next = findMatches(work);
+      if (!next.length) break;
+      var set2 = new Set();
+      next.forEach(function (g) {
+        g.cells.forEach(function (rc) { set2.add(rc[0] + ',' + rc[1]); });
+      });
+      set2.forEach(function (k) {
+        var p = k.split(',').map(Number);
+        var c0 = work[p[0]][p[1]];
+        if (c0 && c0.blocker && c0.blocker !== 'none') c0.blocker = 'none';
+        work[p[0]][p[1]] = cell(null);
+      });
+      gravity(work);
+      for (var rr = 0; rr < rows; rr++) {
+        for (var cc = 0; cc < cols; cc++) {
+          var w1 = work[rr][cc];
+          if (!w1.void && !w1.color && w1.special !== 'bomb' && !w1.ingredient
+            && w1.blocker === 'none' && !w1.lock) work[rr][cc] = cell(refillColor(rand));
+        }
+      }
+    }
+
     return work;
   }
 
@@ -820,8 +945,13 @@
     findMatches: findMatches,
     evaluateMove: evaluateMove,
     enumerateMoves: enumerateMoves,
+    rankMoves: rankMoves,
     bestMove: bestMove,
     hasAnyMove: hasAnyMove,
+    FONT: FONT,
+    matchDigit: matchDigit,
+    readNumber: readNumber,
+    findSquares: findSquares,
     boardSignature: boardSignature,
     validateBoard: validateBoard,
     BLOCKER_KIND: BLOCKER_KIND,
@@ -872,6 +1002,7 @@
     },
     maxMoves: 300,
     minSide: 18,
+    readHud: true,
     manual: null
   };
 
@@ -886,6 +1017,8 @@
     plan: null,
     goals: null,
     movesLeft: null,
+    hudGoals: null,
+    outOfMoves: false,
     status: 'ready',
     keysBound: false,
     calibration: false,
@@ -1055,13 +1188,24 @@
       }
     }
     var colTotal = Math.ceil(H / step), rowTotal = Math.ceil(W / step);
-    var left = -1, right = -1, top = -1, bottom = -1;
-    for (x = 0; x < W; x++) {
-      if (colHit[x] / colTotal > 0.18) { if (left < 0) left = x; right = x; }
+    // The biggest run of colourful rows and columns is the board. A HUD bar
+    // above the board is a shorter run, so it is left out.
+    function bigRun(hit, total) {
+      var bestStart = -1, bestLen = 0, start = -1, len = 0;
+      for (var i = 0; i < hit.length; i++) {
+        if (hit[i] / total > 0.18) {
+          if (start < 0) { start = i; len = 0; }
+          len++;
+          if (len > bestLen) { bestLen = len; bestStart = start; }
+        } else {
+          start = -1;
+        }
+      }
+      return bestLen ? { start: bestStart, end: bestStart + bestLen - 1 } : null;
     }
-    for (y = 0; y < H; y++) {
-      if (rowHit[y] / rowTotal > 0.18) { if (top < 0) top = y; bottom = y; }
-    }
+    var runX = bigRun(colHit, colTotal), runY = bigRun(rowHit, rowTotal);
+    var left = runX ? runX.start : -1, right = runX ? runX.end : -1;
+    var top = runY ? runY.start : -1, bottom = runY ? runY.end : -1;
     if (left < 0 || top < 0 || right - left < 80 || bottom - top < 80) {
       return { left: 0, top: 0, width: W, height: H, auto: false };
     }
@@ -1250,6 +1394,120 @@
     };
   }
 
+  // ---- HUD digits ------------------------------------------------------
+
+  // Find the glyphs of a bright text line inside a band of the composite and
+  // read each line as a number with the built-in 5x7 digit font.
+  function readDigits(data, W, H, x0, x1, y0, y1) {
+    var w = x1 - x0 + 1, h = y1 - y0 + 1;
+    if (w < 8 || h < 8) return [];
+    var mask = new Uint8Array(w * h);
+    for (var y = 0; y < h; y++) {
+      for (var x = 0; x < w; x++) {
+        var k = ((y + y0) * W + (x + x0)) * 4;
+        var r = data[k], g = data[k + 1], b = data[k + 2];
+        var mx = Math.max(r, g, b), mn = Math.min(r, g, b);
+        if (mx > 195 && mx - mn < 70) mask[y * w + x] = 1;
+      }
+    }
+
+    var seen = new Uint8Array(w * h), boxes = [];
+    var stack = [];
+    for (var sy = 0; sy < h; sy++) {
+      for (var sx = 0; sx < w; sx++) {
+        var idx = sy * w + sx;
+        if (!mask[idx] || seen[idx]) continue;
+        var bx0 = sx, bx1 = sx, by0 = sy, by1 = sy, n = 0;
+        stack.length = 0;
+        stack.push(idx);
+        seen[idx] = 1;
+        while (stack.length) {
+          var cur = stack.pop();
+          var cy = (cur / w) | 0, cx = cur % w;
+          n++;
+          if (cx < bx0) bx0 = cx;
+          if (cx > bx1) bx1 = cx;
+          if (cy < by0) by0 = cy;
+          if (cy > by1) by1 = cy;
+          var nb = [cur - 1, cur + 1, cur - w, cur + w];
+          for (var i = 0; i < 4; i++) {
+            var nx = nb[i];
+            if (nx < 0 || nx >= mask.length) continue;
+            if (Math.abs(((nx % w) - cx)) > 1) continue;
+            if (mask[nx] && !seen[nx]) { seen[nx] = 1; stack.push(nx); }
+          }
+        }
+        var bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+        if (bh < 9 || bh > 44 || bw < 3 || bw > 44 || n < 12) continue;
+        boxes.push({ x: bx0, y: by0, w: bw, h: bh });
+      }
+    }
+    if (!boxes.length) return [];
+
+    // Group the boxes into lines by vertical overlap.
+    boxes.sort(function (a, b) { return a.y - b.y || a.x - b.x; });
+    var lines = [];
+    boxes.forEach(function (box) {
+      var line = null;
+      for (var i = 0; i < lines.length; i++) {
+        var l = lines[i];
+        var overlap = Math.min(l.y + l.h, box.y + box.h) - Math.max(l.y, box.y);
+        if (overlap > Math.min(l.h, box.h) * 0.5) { line = l; break; }
+      }
+      if (!line) { line = { x: box.x, y: box.y, w: box.w, h: box.h, items: [] }; lines.push(line); }
+      line.items.push(box);
+    });
+
+    var out = [];
+    lines.forEach(function (line) {
+      line.items.sort(function (a, b) { return a.x - b.x; });
+      var masks = line.items.map(function (box) {
+        var rows = [];
+        for (var ry = 0; ry < 7; ry++) {
+          var bits = '';
+          for (var rx = 0; rx < 5; rx++) {
+            var ink = 0, total = 0;
+            var yStart = box.y + Math.floor((ry * box.h) / 7);
+            var yEnd = box.y + Math.floor(((ry + 1) * box.h) / 7);
+            var xStart = box.x + Math.floor((rx * box.w) / 5);
+            var xEnd = box.x + Math.floor(((rx + 1) * box.w) / 5);
+            for (var yy = yStart; yy < Math.max(yEnd, yStart + 1); yy++) {
+              for (var xx = xStart; xx < Math.max(xEnd, xStart + 1); xx++) {
+                total++;
+                if (yy >= 0 && yy < h && xx >= 0 && xx < w && mask[yy * w + xx]) ink++;
+              }
+            }
+            bits += total && ink / total > 0.45 ? '1' : '0';
+          }
+          rows.push(bits);
+        }
+        return rows;
+      });
+      var value = readNumber(masks);
+      if (value != null) {
+        out.push({ x: line.x + x0, y: line.y + y0, w: line.w, h: line.h, value: value, digits: masks.length });
+      }
+    });
+    out.sort(function (a, b) { return a.x - b.x; });
+    return out;
+  }
+
+  // The moves counter sits at the top left of the HUD, the goal numbers to its
+  // right.
+  function readHudBand(data, W, H, box) {
+    var top = Math.max(0, Math.round(box.top) - 120);
+    var bottom = Math.round(box.top) - 2;
+    if (bottom - top < 12) return null;
+    var lines = readDigits(data, W, H, 0, W - 1, top, bottom);
+    if (!lines.length) return null;
+    var moves = lines[0].value;
+    return {
+      moves: moves != null && moves <= 999 ? moves : null,
+      goals: lines.slice(1).map(function (l) { return l.value; }),
+      count: lines.length
+    };
+  }
+
   function classifyStats(st, palette) {
     // A hole in the board: a flat, very dark patch with no candy.
     if (st.colorful < 0.2 && st.light < 0.2 && st.chroma < 0.12) return cell(null, { void: true });
@@ -1338,6 +1596,7 @@
     STATE.lastDims = { rows: pick.rows, cols: pick.cols, bg: bg };
 
     var goals = boardGoals(grid);
+    var hud = readHudBand(data, comp.width, comp.height, box);
     var out = {
       grid: grid,
       goals: goals,
@@ -1345,6 +1604,7 @@
         rows: pick.rows,
         cols: pick.cols,
         box: box,
+        hud: hud,
         bg: bg,
         palette: palette,
         primary: list[0],
@@ -1470,7 +1730,15 @@
       var check = validateBoard(read.grid);
       if (!check.ok) throw new Error(check.reasons.join('; '));
 
-      var moves = enumerateMoves(read.grid);
+      // The HUD gives the moves left and the goal numbers, when its text can
+      // be read. A miss keeps the value the user typed with setMoves().
+      var hud = read.board.hud;
+      if (CONFIG.readHud && hud && hud.moves != null) {
+        STATE.movesLeft = hud.moves;
+        STATE.hudGoals = hud.goals;
+      }
+
+      var moves = rankMoves(read.grid, { movesLeft: STATE.movesLeft });
       STATE.learned = {
         grid: read.grid,
         board: read.board,
@@ -1532,6 +1800,19 @@
 
     if (settled.board.signature === before) {
       throw new Error('the board did not change after the swap');
+    }
+
+    // The level is over when the counter reaches zero, or when the HUD is not
+    // seen at all and the bot was told the level has no moves left.
+    var hudAfter = settled.board && settled.board.hud;
+    if (hudAfter && hudAfter.moves != null) {
+      if (STATE.movesLeft != null && hudAfter.moves > STATE.movesLeft) {
+        STATE.lastError = 'moves counter went up (' + STATE.movesLeft + ' to ' + hudAfter.moves + ')';
+      }
+      STATE.movesLeft = hudAfter.moves;
+      if (hudAfter.moves === 0) STATE.outOfMoves = true;
+    } else if (STATE.movesLeft != null && STATE.movesLeft > 0) {
+      STATE.movesLeft -= 1;
     }
 
     STATE.moves++;
@@ -1600,6 +1881,7 @@
 
     try {
       while (STATE.running) {
+        if (STATE.outOfMoves || STATE.movesLeft === 0) { stop('no moves left'); return; }
         if (STATE.moves >= CONFIG.maxMoves) { stop('move limit reached (' + CONFIG.maxMoves + ')'); return; }
 
         var learned = STATE.learned;
@@ -1645,7 +1927,7 @@
   // ---- panel -----------------------------------------------------------
 
   var CSS = [
-    '#ccrush-panel{position:fixed;right:12px;bottom:12px;z-index:2147483647;width:270px;',
+    '#ccrush-panel{position:fixed;right:12px;bottom:12px;z-index:2147483647;width:280px;',
     'box-sizing:border-box;display:flex;flex-direction:column;gap:8px;overflow:hidden;',
     'font:11px/1.45 system-ui,-apple-system,Segoe UI,sans-serif;color:#eef4ff;',
     'background:rgba(14,17,24,.96);border:1px solid #28d7ff;border-radius:10px;',
@@ -1709,7 +1991,10 @@
     var goals = STATE.goals ? goalSummary(STATE.goals) : '-';
     var moves = STATE.movesLeft == null ? '?' : STATE.movesLeft;
     var paceName = paceOf(STATE.plan, STATE.movesLeft);
-    return 'Moves: ' + moves + ' | Goals: ' + goals + ' | Pace: ' + paceName;
+    var goalCount = STATE.goals ? STATE.goals.total : '-',
+      hudGoal = STATE.hudGoals && STATE.hudGoals.length ? STATE.hudGoals.join('/') : null;
+    var goalText = hudGoal ? goalCount + ' (HUD ' + hudGoal + ')' : goalCount;
+    return 'Moves: ' + moves + ' | Goal: ' + goalText + ' | Pace: ' + paceName;
   }
 
   function panelDoc() { return STATE.hostDoc || document; }
@@ -1875,6 +2160,17 @@
             ctx.strokeStyle = 'rgba(255,255,255,.85)';
             ctx.lineWidth = 2;
             ctx.strokeRect(x + 3, y + 3, size - 7, size - 7);
+          } else if (cellv.special === 'fish') {
+            ctx.fillStyle = 'rgba(255,255,255,.9)';
+            ctx.beginPath();
+            ctx.arc(x + size * 0.55, y + size * 0.5, size * 0.16, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.moveTo(x + size * 0.4, y + size * 0.5);
+            ctx.lineTo(x + size * 0.22, y + size * 0.36);
+            ctx.lineTo(x + size * 0.22, y + size * 0.64);
+            ctx.closePath();
+            ctx.fill();
           }
           if (cellv.lock) {
             ctx.strokeStyle = 'rgba(20,20,24,.9)';

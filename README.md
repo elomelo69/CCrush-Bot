@@ -46,6 +46,26 @@ code runs on a plain board, a cut-out board or a jelly level.
 - Plays the best move forward a few steps and shows the next 3 moves plus a
   rough count of the moves that clear the blocked cells (see Plan).
 
+### Special candy rules in the simulator
+
+| Shape | Creates | Note |
+| --- | --- | --- |
+| 3 in a row or column | nothing | clears and damages neighbours |
+| 4 in a row | vertical striped | clears its column |
+| 4 in a column | horizontal striped | clears its row |
+| 2x2 square | Swedish Fish | swims to goal tiles |
+| 5 in a straight line | colour bomb | clears one colour |
+| L or T shape | wrapped | two 3x3 blasts |
+
+Combos: bomb+bomb, bomb+striped, bomb+wrapped, bomb+fish, striped+wrapped,
+striped+striped, wrapped+wrapped, fish+fish, fish+striped, fish+wrapped. Each
+one has its own score, so the planner picks the strongest legal swap first.
+
+After every swap the simulator runs the clear, the blocker damage, the drop
+and a refill, then repeats the new matches as a cascade for up to 6 steps, the
+same limit the game uses. A tight level (`goals / moves > 1.5`) pushes a swap
+that clears nothing and opens nothing down the list.
+
 ### Goals and pace
 
 The HUD line in the panel shows `Moves`, `Goals` and `Pace`.
@@ -55,9 +75,13 @@ The HUD line in the panel shows `Moves`, `Goals` and `Pace`.
   level table.
 - `Pace` compares the rough move count with the moves left: `safe`, `tight` or
   `short`.
-- The moves counter is drawn on the game canvas, so the bot cannot read it
-  without OCR. Type it once with `CCRush.setMoves(21)`; the bot lowers it by
-  one after each move. Until then the line shows `Moves: ?`.
+- The bot reads the moves counter and the goal numbers on the HUD band above
+  the board with a built-in 5x7 digit font. White text on the pink bar becomes
+a number, and the leftmost number is the moves counter.
+- If the HUD text cannot be read, the line shows `Moves: ?`. Type it once with
+  `CCRush.setMoves(21)`; the bot lowers it by one after each move.
+- After every move the bot reads the counter again. `Auto Win` stops at 0
+  moves instead of wasting a heart.
 
 ### Plan
 
@@ -288,7 +312,19 @@ file, so you can see which build is installed.
 
 ---
 
-## 7. What is not automatic yet
+## 7. What is checked, and what is not
+
+Checked in the Node tests: the shape rules above, the combo scores, gravity
+through voids, fences, locks, ingredient drops, goal counts, pace, ranking,
+and every digit of the built-in font.
+
+Checked in the browser on four mock boards: void cutouts, jelly, frosting,
+chocolate, licorice, a lock, a 7x8 board and a plain 8x9 board.
+
+Not checked on the real game yet: the HUD digits, the fence picture, fish and
+lucky candy sprites, and the goal-card icons.
+
+## 8. What is not automatic yet
 
 - **Moves counter.** It is text on the game canvas. Without OCR the bot cannot
   read it, so use `CCRush.setMoves(n)`.
@@ -305,7 +341,7 @@ file, so you can see which build is installed.
 All of these need one screenshot of the real game with the calibration overlay
 on. Send that, and the tests get tuned to it.
 
-## 8. Limits
+## 9. Limits
 
 - The classifier is a set of measured heuristics, not a trained model. It can
   misread a cell on an unusual level or a heavy animation. The Learn preview

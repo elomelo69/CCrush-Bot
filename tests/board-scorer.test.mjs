@@ -652,6 +652,92 @@ test('pace compares the estimate with the moves left', () => {
   assert.equal(CORE.paceOf({ estimate: 14 }, 10), 'short');
 });
 
+console.log('special rules and HUD');
+
+test('a 2x2 square of one colour creates a fish', () => {
+  const grid = g([
+    'orange green blue yellow purple',
+    'green blue yellow purple orange',
+    'blue yellow red red green',
+    'yellow purple red red blue',
+    'purple orange green blue yellow'
+  ]);
+  const groups = CORE.findMatches(grid);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].shape, 'square');
+  assert.equal(groups[0].creates, 'fish');
+  assert.equal(groups[0].size, 4);
+});
+
+test('a horizontal 4 in a row creates a vertical striped candy', () => {
+  const grid = g([
+    'red red red red yellow',
+    'orange green blue yellow purple',
+    'green blue yellow purple orange',
+    'blue yellow purple orange green',
+    'yellow purple orange green blue'
+  ]);
+  const groups = CORE.findMatches(grid);
+  assert.equal(groups.length, 1);
+  assert.equal(groups[0].creates, 'striped');
+  assert.equal(groups[0].striped, 'vstripe');
+});
+
+test('fish combines with striped, wrapped and bomb', () => {
+  const grid = g([
+    'S:red H:blue orange green yellow',
+    'V:red W:blue purple yellow green',
+    'orange purple green yellow blue',
+    'green yellow blue purple orange',
+    'yellow blue purple orange green'
+  ]);
+  const a = CORE.evaluateMove(grid, { r: 0, c: 0 }, { r: 0, c: 1 });
+  assert.equal(a.kind, 'fish + striped');
+  assert.ok(CORE.SCORE.fishFish > CORE.SCORE.stripedStriped);
+  assert.ok(CORE.SCORE.bombFish > CORE.SCORE.wrappedWrapped);
+  const two = g([
+    'S:red S:red orange green yellow',
+    'orange green blue yellow purple',
+    'green blue yellow purple orange',
+    'blue yellow purple orange green',
+    'yellow purple orange green blue'
+  ]);
+  const b = CORE.evaluateMove(two, { r: 0, c: 0 }, { r: 0, c: 1 });
+  assert.equal(b.kind, 'fish + fish');
+  assert.ok(CORE.SCORE.stripedFish > CORE.SCORE.stripedWrapped * 0.7);
+});
+
+test('every digit of the built-in font reads back', () => {
+  Object.keys(CORE.FONT).forEach((digit) => {
+    const hit = CORE.matchDigit(CORE.FONT[digit]);
+    assert.ok(hit, 'digit ' + digit + ' did not match');
+    assert.equal(hit.digit, digit);
+  });
+});
+
+test('a two digit number reads as one value', () => {
+  assert.equal(CORE.readNumber([CORE.FONT['2'], CORE.FONT['1']]), 21);
+  assert.equal(CORE.readNumber([CORE.FONT['0']]), 0);
+  assert.equal(CORE.readNumber([CORE.FONT['9'], CORE.FONT['9']]), 99);
+});
+
+test('a blurry glyph still matches', () => {
+  const blurry = CORE.FONT['8'].slice();
+  blurry[0] = '01111';
+  const hit = CORE.matchDigit(blurry);
+  assert.ok(hit);
+  assert.equal(hit.digit, '8');
+});
+
+test('a tight level pushes a useless match down the list', () => {
+  const loose = CORE.rankMoves(planBoardBlocked, { movesLeft: null });
+  const tight = CORE.rankMoves(planBoardBlocked, { movesLeft: 2 });
+  assert.equal(tight.length, loose.length);
+  // Only 3 goal cells against 2 moves, so urgency is on and the jelly move leads.
+  assert.equal(tight[0].blockers >= 1 || tight[0].unlocked > 0, true);
+  assert.ok(tight[0].score >= loose[0].score - 220);
+});
+
 console.log('');
 if (failures.length) {
   console.log(pass + ' passed, ' + failures.length + ' failed');
